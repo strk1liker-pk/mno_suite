@@ -1,0 +1,11 @@
+-r requirements-cpu.txt
+tensorboard
+einops
+timm
+mamba-ssm
+diffusers
+scipy
+matplotlib
+Pillow
+PyYAML
+pytest
