@@ -1,4 +1,4 @@
-"""Assign AVBP records before expanding them into model inputs."""
+"""Assign simulation records before extracting windows."""
 
 import hashlib
 import json
@@ -36,6 +36,8 @@ def _temporal_splits(reader, keys):
         if not isinstance(start, Integral) or not isinstance(end, Integral):
             raise ValueError(f"{key}: temporal split requires integer frame_start and frame_end")
         start, stop = int(start), int(end) + 1
+        if "full_concentration" not in group or not getattr(group["full_concentration"], "shape", None):
+            raise ValueError(f"{key}: missing or invalid full_concentration")
         if stop <= start or stop - start != group["full_concentration"].shape[0]:
             raise ValueError(f"{key}: frame interval does not match the stored sequence")
         intervals[idx] = (start, stop)

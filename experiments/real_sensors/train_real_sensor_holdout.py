@@ -11,7 +11,10 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
 
-from datasets.real_responses import SENSORS, fit_response_scale, input_digest, normalize_responses, run_parameters
+from datasets.real_responses import (
+    fit_response_scale, fresh_output, input_digest, load_layout, normalize_responses,
+    run_parameters, sensor_ids, validate_rows,
+)
 
 
 def seed_all(seed):
@@ -22,7 +25,14 @@ def seed_all(seed):
 
 def read_rows(path):
     with path.open("r", encoding="utf-8-sig", newline="") as f:
-        return list(csv.DictReader(f))
+        reader = csv.DictReader(f)
+        fields = reader.fieldnames or []
+        if len(set(fields)) != len(fields) or not {"experiment_id", "time_sec"}.issubset(fields):
+            raise ValueError(f"{path}: expected unique headers including experiment_id and time_sec")
+        rows = list(reader)
+    if not rows or any(not row["experiment_id"] or None in row for row in rows):
+        raise ValueError(f"{path}: expected nonempty rows with release IDs matching the header")
+    return rows
 
 
 def to_float(value):
@@ -54,7 +64,7 @@ def default_split(experiments, test_ratio=0.2, val_ratio=0.1):
     val = experiments[-n_test - n_val:-n_test]
     train = experiments[: -n_test - n_val]
     if not train:
-        raise ValueError("训练实验数量为 0，请减少验证/测试比例或手动指定划分。")
+        raise ValueError("No training releases; provide more releases or reduce the validation/test ratios.")
     return train, val, test
 
 
@@ -62,7 +72,7 @@ def normalize_wind(groups, train_experiments):
     values = []
     for exp in train_experiments:
         for row in groups[exp]:
-            values.append([to_float(row["wind_dir_1021_vdc"]), to_float(row["wind_speed_1022_vdc"])])
+            values.append([to_float(row["wind_direction_deg"]), to_float(row["wind_speed"])])
     cols = list(zip(*values))
     stats = []
     for col in cols:
@@ -73,11 +83,11 @@ def normalize_wind(groups, train_experiments):
     return stats
 
 
-def choose_visible_sensors(observed_count, mask_seed):
-    if observed_count >= len(SENSORS):
-        raise ValueError("observed_count 必须小于传感器总数，至少要留出 1 个传感器。")
+def choose_visible_sensors(observed_count, mask_seed, sensor_count):
+    if not 0 < observed_count < sensor_count:
+        raise ValueError("Both observed and held-out sensors are required")
     rng = random.Random(mask_seed)
-    indices = list(range(len(SENSORS)))
+    indices = list(range(sensor_count))
     rng.shuffle(indices)
     visible = sorted(indices[:observed_count])
     hidden = sorted(indices[observed_count:])
@@ -85,12 +95,15 @@ def choose_visible_sensors(observed_count, mask_seed):
 
 
 class RealSensorWindowDataset(Dataset):
-    def __init__(self, groups, experiments, seq_len, stride, observed_count, mask_seed, wind_stats):
+    def __init__(self, groups, experiments, seq_len, stride, observed_count, mask_seed, wind_stats, sensors):
+        if seq_len < 2 or stride < 1:
+            raise ValueError("Expected seq_len >= 2 and stride >= 1")
+        self.sensors = sensors
         self.groups = groups
         self.experiments = list(experiments)
         self.seq_len = seq_len
         self.stride = stride
-        self.visible, self.hidden = choose_visible_sensors(observed_count, mask_seed)
+        self.visible, self.hidden = choose_visible_sensors(observed_count, mask_seed, len(sensors))
         self.wind_stats = wind_stats
         self.index = []
         for exp in self.experiments:
@@ -100,7 +113,7 @@ class RealSensorWindowDataset(Dataset):
             for start in range(0, n - seq_len + 1, stride):
                 self.index.append((exp, start))
         if not self.index:
-            raise ValueError("没有可用时间窗口，请减小 --seq-len 或检查输入数据。")
+            raise ValueError("No windows; reduce --seq-len or check release lengths.")
 
     def __len__(self):
         return len(self.index)
@@ -111,8 +124,8 @@ class RealSensorWindowDataset(Dataset):
         y = []
         wind = []
         for row in rows:
-            y.append([to_float(row[f"gas_{sensor}_norm"]) for sensor in SENSORS])
-            wind_raw = [to_float(row["wind_dir_1021_vdc"]), to_float(row["wind_speed_1022_vdc"])]
+            y.append([to_float(row[f"gas_{sensor}_norm"]) for sensor in self.sensors])
+            wind_raw = [to_float(row["wind_direction_deg"]), to_float(row["wind_speed"])]
             wind.append([(v - mean) / std for v, (mean, std) in zip(wind_raw, self.wind_stats)])
 
         y = torch.tensor(y, dtype=torch.float32)
@@ -126,7 +139,7 @@ class RealSensorWindowDataset(Dataset):
 
 
 class SensorTemporalModel(nn.Module):
-    def __init__(self, model_type, input_dim=20, output_dim=9, hidden_dim=128, num_layers=2, dropout=0.1):
+    def __init__(self, model_type, input_dim, output_dim, hidden_dim=128, num_layers=2, dropout=0.1):
         super().__init__()
         self.model_type = model_type
         self.input_proj = nn.Linear(input_dim, hidden_dim)
@@ -149,11 +162,11 @@ class SensorTemporalModel(nn.Module):
             )
             self.backbone = nn.TransformerEncoder(layer, num_layers=num_layers)
             self.norm = nn.LayerNorm(hidden_dim)
-        elif model_type == "ours_lite":
-            self.backbone = OursLiteBlock(hidden_dim, num_layers=num_layers, dropout=dropout)
+        elif model_type == "conv_gru":
+            self.backbone = TemporalConvGRUBlock(hidden_dim, num_layers=num_layers, dropout=dropout)
             self.norm = nn.LayerNorm(hidden_dim)
-        elif model_type == "ours_lite_v2":
-            self.backbone = OursLiteV2Block(hidden_dim, num_layers=num_layers, dropout=dropout)
+        elif model_type == "multiscale_bigru":
+            self.backbone = MultiscaleBiGRUBlock(hidden_dim, num_layers=num_layers, dropout=dropout)
             self.norm = nn.LayerNorm(hidden_dim * 2)
         elif model_type == "resnet":
             self.backbone = TemporalResNetBlock(
@@ -174,9 +187,9 @@ class SensorTemporalModel(nn.Module):
             )
             self.norm = nn.LayerNorm(hidden_dim)
         else:
-            raise ValueError(f"未知模型类型：{model_type}")
+            raise ValueError(f"Unsupported model: {model_type}")
         self.head = nn.Sequential(
-            nn.Linear(hidden_dim * 2 if model_type == "ours_lite_v2" else hidden_dim, hidden_dim),
+            nn.Linear(hidden_dim * 2 if model_type == "multiscale_bigru" else hidden_dim, hidden_dim),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(hidden_dim, output_dim),
@@ -192,8 +205,8 @@ class SensorTemporalModel(nn.Module):
         return self.head(h)
 
 
-class OursLiteBlock(nn.Module):
-    """真实数据适配版：时序卷积提局部扩散趋势，GRU 建模长时依赖。"""
+class TemporalConvGRUBlock(nn.Module):
+    """Temporal convolution with a GRU for long-range dependencies."""
 
     def __init__(self, hidden_dim, num_layers, dropout):
         super().__init__()
@@ -219,8 +232,8 @@ class OursLiteBlock(nn.Module):
         return h
 
 
-class OursLiteV2Block(nn.Module):
-    """真实数据适配增强版：多尺度时序卷积 + 双向 GRU，用于离线响应重建。"""
+class MultiscaleBiGRUBlock(nn.Module):
+    """Multiscale convolution and bidirectional GRU for offline reconstruction."""
 
     def __init__(self, hidden_dim, num_layers, dropout):
         super().__init__()
@@ -250,7 +263,7 @@ class OursLiteV2Block(nn.Module):
 
 
 class TemporalResidualBlock(nn.Module):
-    """ResNet 的一维时序适配块。"""
+    """Temporal residual block."""
 
     def __init__(self, hidden_dim, dropout):
         super().__init__()
@@ -269,7 +282,7 @@ class TemporalResidualBlock(nn.Module):
 
 
 class TemporalResNetBlock(nn.Module):
-    """沿时间轴提取局部响应模式的 ResNet baseline。"""
+    """Temporal ResNet baseline."""
 
     def __init__(self, hidden_dim, num_layers, dropout):
         super().__init__()
@@ -286,7 +299,7 @@ class TemporalResNetBlock(nn.Module):
 
 
 class TemporalLMOModuleBlock(nn.Module):
-    """LMO 局部算子块的一维时序适配。"""
+    """Temporal local operator."""
 
     def __init__(self, hidden_dim, dropout):
         super().__init__()
@@ -319,7 +332,7 @@ class TemporalLMOModuleBlock(nn.Module):
 
 
 class TemporalLMOBlock(nn.Module):
-    """重复局部算子积分块的 Temporal LMO baseline。"""
+    """Temporal LMO baseline."""
 
     def __init__(self, hidden_dim, num_layers, dropout):
         super().__init__()
@@ -336,7 +349,7 @@ class TemporalLMOBlock(nn.Module):
 
 
 class SpectralConv1d(nn.Module):
-    """沿时间轴执行 Fourier operator mapping。"""
+    """Fourier operator along the time axis."""
 
     def __init__(self, hidden_dim, modes=16):
         super().__init__()
@@ -371,7 +384,7 @@ class SpectralConv1d(nn.Module):
 
 
 class TemporalRecFNOBlock(nn.Module):
-    """一维 Fourier operator 加 GRU 的 RecFNO 时序适配版。"""
+    """Temporal RecFNO with a GRU."""
 
     def __init__(self, hidden_dim, num_layers, dropout, modes=16):
         super().__init__()
@@ -430,7 +443,7 @@ def reconstruction_loss(pred, target, mask, loss_type, delta_weight):
     elif loss_type == "huber":
         value_loss = masked_huber(pred, target, mask)
     else:
-        raise ValueError(f"未知损失类型：{loss_type}")
+        raise ValueError(f"Unsupported loss: {loss_type}")
     if delta_weight <= 0:
         return value_loss
     return value_loss + delta_weight * masked_delta_l1(pred, target, mask)
@@ -477,7 +490,7 @@ def metrics(pred, true, mask):
 def write_csv(path, rows):
     path.parent.mkdir(parents=True, exist_ok=True)
     if not rows:
-        raise ValueError(f"没有内容可写：{path}")
+        raise ValueError(f"No rows for {path}")
     with path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         writer.writeheader()
@@ -486,23 +499,31 @@ def write_csv(path, rows):
 
 def train_one(args):
     seed_all(args.seed)
+    input_sha256 = input_digest(args.input)
+    layout_sha256 = input_digest(args.layout)
+    sensors = sensor_ids(load_layout(args.layout))
     rows = read_rows(args.input)
     groups = group_by_experiment(rows)
     experiments = sorted(groups)
     train_exps, val_exps, test_exps = default_split(experiments, args.test_ratio, args.val_ratio)
     if args.validation_only:
         groups = {exp: groups[exp] for exp in train_exps + val_exps}
-    response_scale = fit_response_scale(row for exp in train_exps for row in groups[exp])
-    normalize_responses((row for data in groups.values() for row in data), response_scale)
+    selected = [row for data in groups.values() for row in data]
+    validate_rows(selected, sensors)
+    response_scale = fit_response_scale((row for exp in train_exps for row in groups[exp]), sensors)
+    normalize_responses(selected, response_scale, sensors)
+    fresh_output(args.outdir)
+    with (args.outdir / "config.json").open("x", encoding="utf-8") as stream:
+        json.dump(vars(args), stream, default=str, indent=2)
     wind_stats = normalize_wind(groups, train_exps)
 
     train_ds = RealSensorWindowDataset(
         groups, train_exps, args.seq_len, args.stride,
-        args.observed_count, args.mask_seed, wind_stats,
+        args.observed_count, args.mask_seed, wind_stats, sensors,
     )
     val_ds = RealSensorWindowDataset(
         groups, val_exps, args.seq_len, args.eval_stride,
-        args.observed_count, args.mask_seed, wind_stats,
+        args.observed_count, args.mask_seed, wind_stats, sensors,
     )
 
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers)
@@ -510,7 +531,7 @@ def train_one(args):
 
     device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
     model = SensorTemporalModel(
-        args.model, hidden_dim=args.hidden_dim,
+        args.model, input_dim=2 * len(sensors) + 2, output_dim=len(sensors), hidden_dim=args.hidden_dim,
         num_layers=args.num_layers, dropout=args.dropout,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -527,25 +548,29 @@ def train_one(args):
             loss_mask = loss_mask.to(device)
             pred = model(x)
             loss = reconstruction_loss(pred, y, loss_mask, args.loss, args.delta_loss_weight)
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"Nonfinite loss in epoch {epoch}")
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip, error_if_nonfinite=True)
             optimizer.step()
             train_losses.append(loss.item())
 
         val_pred, val_true, val_mask = collect_predictions(model, val_loader, device)
         val_metrics = metrics(val_pred, val_true, val_mask)
+        if not all(map(math.isfinite, val_metrics.values())):
+            raise RuntimeError("Nonfinite validation metrics")
         train_loss = statistics.fmean(train_losses)
         row = {
             "epoch": epoch,
-            "train_l1": train_loss,
+            "train_loss": train_loss,
             "val_mae": val_metrics["mae"],
             "val_rmse": val_metrics["rmse"],
             "val_pearson": val_metrics["pearson"],
         }
         history.append(row)
         print(
-            f"epoch={epoch:03d} train_l1={train_loss:.6f} "
+            f"epoch={epoch:03d} train_loss={train_loss:.6f} "
             f"val_rmse={val_metrics['rmse']:.6f} val_mae={val_metrics['mae']:.6f} "
             f"val_pearson={val_metrics['pearson']:.4f}",
             flush=True,
@@ -558,7 +583,8 @@ def train_one(args):
 
     if best_state is None:
         raise ValueError("No valid validation score")
-    validation = {**run_parameters(args), "input_sha256": input_digest(args.input),
+    validation = {**run_parameters(args), "input_sha256": input_sha256,
+                  "layout_sha256": layout_sha256,
                   "best_epoch": best_epoch, "response_scale": response_scale,
                   **{f"val_{k}": v for k, v in best_metrics.items()}}
     if args.validation_only:
@@ -570,18 +596,20 @@ def train_one(args):
     model.load_state_dict(best_state)
     test_ds = RealSensorWindowDataset(
         groups, test_exps, args.seq_len, args.eval_stride,
-        args.observed_count, args.mask_seed, wind_stats,
+        args.observed_count, args.mask_seed, wind_stats, sensors,
     )
     test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
     test_pred, test_true, test_mask = collect_predictions(model, test_loader, device)
     test_metrics = metrics(test_pred, test_true, test_mask)
+    if not all(map(math.isfinite, test_metrics.values())):
+        raise RuntimeError("Nonfinite test metrics")
 
     args.outdir.mkdir(parents=True, exist_ok=True)
     torch.save({
         "model_state": model.state_dict(),
         "args": {key: str(v) if isinstance(v, Path) else v for key, v in vars(args).items()},
         "input_sha256": validation["input_sha256"],
-        "sensors": SENSORS,
+        "sensors": sensors, "layout_sha256": validation["layout_sha256"],
         "visible_indices": train_ds.visible,
         "hidden_indices": train_ds.hidden,
         "train_experiments": train_exps,
@@ -603,32 +631,30 @@ def train_one(args):
         "train_windows": len(train_ds),
         "val_windows": len(val_ds),
         "test_windows": len(test_ds),
-        "visible_sensors": "|".join(SENSORS[i] for i in train_ds.visible),
-        "hidden_sensors": "|".join(SENSORS[i] for i in train_ds.hidden),
+        "visible_sensors": "|".join(sensors[i] for i in train_ds.visible),
+        "hidden_sensors": "|".join(sensors[i] for i in train_ds.hidden),
         "train_experiments": "|".join(train_exps),
         "val_experiments": "|".join(val_exps),
         "test_experiments": "|".join(test_exps),
         **{f"test_{k}": v for k, v in test_metrics.items()},
     }
     write_csv(args.outdir / f"summary_{args.model}_obs{args.observed_count}_seed{args.seed}.csv", [summary])
-    (args.outdir / f"config_{args.model}_obs{args.observed_count}_seed{args.seed}.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
     print("TEST", json.dumps(summary, ensure_ascii=False), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--validation-only", action="store_true")
-    parser.add_argument("--input", type=Path, default=Path("outputs/real_diffusion_wave/diffusion_wave_processed_wide.csv"))
-    parser.add_argument("--outdir", type=Path, default=Path("outputs/real_diffusion_wave/train_holdout"))
+    parser.add_argument("--input", "--data-root", type=Path, required=True)
+    parser.add_argument("--layout", type=Path, required=True)
+    parser.add_argument("--outdir", type=Path, default=Path("runs/real_sensors/temporal"))
     parser.add_argument(
         "--model",
         choices=[
-            "lstm", "gru", "transformer", "ours_lite", "ours_lite_v2",
+            "lstm", "gru", "transformer", "conv_gru", "multiscale_bigru",
             "resnet", "lmo", "recfno",
         ],
-        default="ours_lite",
+        default="conv_gru",
     )
     parser.add_argument("--observed-count", type=int, default=5)
     parser.add_argument("--mask-seed", type=int, default=0)

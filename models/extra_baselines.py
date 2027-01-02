@@ -303,7 +303,7 @@ class CNOBaseline(nn.Module):
         try:
             from CNOModule import CNO
         except Exception as exc:
-            raise ImportError("CNOModule.CNO 不可用，无法构建 CNO baseline。") from exc
+            raise ImportError("The CNO baseline requires CNOModule.CNO and its filtered activations.") from exc
 
         self.cno = CNO(
             in_dim=in_ch,

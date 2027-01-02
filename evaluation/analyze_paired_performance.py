@@ -242,6 +242,8 @@ def main() -> None:
         for row, value, raw in zip(results, adjusted, values):
             row[adjusted_key] = value if math.isfinite(raw) else math.nan
 
+    if any((args.outdir / f"paired_significance.{ext}").exists() for ext in ("csv", "md")):
+        raise FileExistsError(f"Paired statistics already exist in {args.outdir}")
     write_csv(args.outdir / "paired_significance.csv", results)
     write_markdown(args.outdir / "paired_significance.md", results)
     print(f"[Verified] windows={len(reference_data)} unit={unit} pairs={len(pairs)} comparisons={len(results)}", flush=True)

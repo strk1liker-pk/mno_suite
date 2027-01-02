@@ -1,7 +1,7 @@
 --ratios 1pct
 --mambano-backbone modified
 --grid-size 128
---training-samples 4048
+--training-samples 0
 --seq-len 8
 --stride 1
 --epochs 80
@@ -36,4 +36,3 @@
 --quality-active-weight 0.5
 --early-stop-start-epoch 35
 --early-stop-patience 25
---no-calibrate-first

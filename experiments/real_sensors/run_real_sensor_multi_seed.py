@@ -1,54 +1,16 @@
 import argparse
-import csv
 import math
-import subprocess
 import sys
 from pathlib import Path
 
-from datasets.real_responses import check_cached_run, input_digest, run_parameters
+from datasets.real_responses import check_cached_run, fresh_output, input_digest, run_parameters
+from experiments.real_sensors.run_real_sensor_holdout_all import (
+    read_summary, stream_command, validate_runs, write_all_summary as write_csv,
+)
 
 
 def parse_ints(text):
     return [int(item.strip()) for item in text.split(",") if item.strip()]
-
-
-def stream_command(cmd, log_path):
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("w", encoding="utf-8") as log_file:
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        assert process.stdout is not None
-        for line in process.stdout:
-            print(line, end="", flush=True)
-            log_file.write(line)
-            log_file.flush()
-        return process.wait()
-
-
-def read_summary(path):
-    with path.open("r", encoding="utf-8-sig", newline="") as f:
-        rows = list(csv.DictReader(f))
-    return rows[0] if rows else {}
-
-
-def write_csv(path, rows):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not rows:
-        return
-    keys = []
-    for row in rows:
-        for key in row:
-            if key not in keys:
-                keys.append(key)
-    with path.open("w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=keys)
-        writer.writeheader()
-        writer.writerows(rows)
 
 
 def to_float(value):
@@ -66,7 +28,7 @@ def mean(values):
 def std(values):
     values = [v for v in values if math.isfinite(v)]
     if len(values) < 2:
-        return 0.0
+        return None
     m = mean(values)
     return math.sqrt(sum((v - m) ** 2 for v in values) / (len(values) - 1))
 
@@ -76,11 +38,11 @@ def parse_sensor_count(text):
 
 
 def format_mean_std(mean_value, std_value):
-    return f"{mean_value:.4f} ± {std_value:.4f}"
+    return f"{mean_value:.4f}" if std_value is None else f"{mean_value:.4f} ± {std_value:.4f}"
 
 
 def validate_run_matrix(rows, observed_counts, seeds, mask_seeds):
-    accepted_statuses = {"done", "skipped_done", "summary_only"}
+    accepted_statuses = {"done", "summary_only"}
     actual = {}
     for row in rows:
         if row.get("status") not in accepted_statuses:
@@ -92,13 +54,15 @@ def validate_run_matrix(rows, observed_counts, seeds, mask_seeds):
         )
         if key in actual:
             raise ValueError(
-                "发现重复实验："
+                "Duplicate run: "
                 f"observed_count={key[0]}, seed={key[1]}, mask_seed={key[2]}"
             )
         actual[key] = row
 
-    if len({row.get("input_sha256") for row in actual.values()}) > 1:
-        raise ValueError("Input files differ across runs")
+    fields = ("input_sha256", "layout_sha256", "model", "train_experiments", "val_experiments",
+              "test_experiments", "seq_len", "eval_stride", "response_scale")
+    if len({tuple(row[key] for key in fields) for row in actual.values()}) > 1:
+        raise ValueError("Input, partitions or protocol differ across runs")
     expected = {
         (observed_count, seed, mask_seed)
         for observed_count in observed_counts
@@ -111,7 +75,7 @@ def validate_run_matrix(rows, observed_counts, seeds, mask_seeds):
         messages = []
         if missing:
             messages.append(
-                "缺失实验="
+                "missing="
                 + ", ".join(
                     f"obs{obs}/seed{seed}/mask{mask}"
                     for obs, seed, mask in missing
@@ -119,13 +83,13 @@ def validate_run_matrix(rows, observed_counts, seeds, mask_seeds):
             )
         if unexpected:
             messages.append(
-                "计划外实验="
+                "unexpected="
                 + ", ".join(
                     f"obs{obs}/seed{seed}/mask{mask}"
                     for obs, seed, mask in unexpected
                 )
             )
-        raise RuntimeError("多 seed/mask 结果矩阵不完整：" + "；".join(messages))
+        raise RuntimeError("Incomplete seed/mask matrix: " + "; ".join(messages))
 
 
 def aggregate(rows, expected_runs_per_setting):
@@ -136,14 +100,14 @@ def aggregate(rows, expected_runs_per_setting):
             row
             for row in rows
             if int(row["observed_count"]) == obs
-            and row.get("status") in {"done", "skipped_done", "summary_only"}
+            and row.get("status") in {"done", "summary_only"}
         ]
         if not subset:
             continue
         if len(subset) != expected_runs_per_setting:
             raise RuntimeError(
-                f"observed_count={obs} 仅有 {len(subset)}/"
-                f"{expected_runs_per_setting} 个完整结果。"
+                f"observed_count={obs} has {len(subset)}/"
+                f"{expected_runs_per_setting} complete runs"
             )
         hidden_counts = {
             parse_sensor_count(row.get("hidden_sensors"))
@@ -151,7 +115,7 @@ def aggregate(rows, expected_runs_per_setting):
         }
         if len(hidden_counts) != 1:
             raise ValueError(
-                f"observed_count={obs} 的被重建传感器数量不一致："
+                f"observed_count={obs} inconsistent held-out sensor counts: "
                 f"{sorted(hidden_counts)}"
             )
         reconstructed_count = next(iter(hidden_counts))
@@ -170,8 +134,8 @@ def aggregate(rows, expected_runs_per_setting):
             ]
             if invalid_indices:
                 raise ValueError(
-                    f"observed_count={obs} 的 {metric_name} 包含无效值，"
-                    f"实验序号={invalid_indices}"
+                    f"observed_count={obs} {metric_name} nonfinite values: "
+                    f"indices={invalid_indices}"
                 )
         mean_mae = mean(mae_values)
         std_mae = std(mae_values)
@@ -192,7 +156,7 @@ def aggregate(rows, expected_runs_per_setting):
             "mae_mean_std": format_mean_std(mean_mae, std_mae),
             "rmse_mean_std": format_mean_std(mean_rmse, std_rmse),
             "pearson_mean_std": format_mean_std(mean_pearson, std_pearson),
-            "std_ddof": 1,
+            "std_ddof": 1 if len(subset) > 1 else "",
             "aggregation_unit": "independent training run",
         }
         out.append(item)
@@ -212,7 +176,7 @@ def paper_rows(aggregate_rows, seeds, mask_seeds):
             "Pearson_mean_std": row["pearson_mean_std"],
             "training_seeds": seed_text,
             "sensor_mask_seeds": mask_seed_text,
-            "std_ddof": 1,
+            "std_ddof": row["std_ddof"],
         }
         for row in aggregate_rows
     ]
@@ -220,6 +184,8 @@ def paper_rows(aggregate_rows, seeds, mask_seeds):
 
 def collect_existing_rows(args, observed_counts, seeds, mask_seeds):
     rows = []
+    digest = input_digest(args.input)
+    parameters = dict(run_parameters(args), layout_sha256=input_digest(args.layout), model=args.model)
     missing_files = []
     for observed_count in observed_counts:
         for seed in seeds:
@@ -228,7 +194,7 @@ def collect_existing_rows(args, observed_counts, seeds, mask_seeds):
                     f"{args.model}_obs{observed_count}_"
                     f"seed{seed}_mask{mask_seed}"
                 )
-                run_dir = args.outdir / run_name
+                run_dir = args.summary_only / run_name
                 summary_file = (
                     run_dir
                     / f"summary_{args.model}_obs{observed_count}_seed{seed}.csv"
@@ -237,26 +203,25 @@ def collect_existing_rows(args, observed_counts, seeds, mask_seeds):
                     missing_files.append(summary_file)
                     continue
                 row = read_summary(summary_file)
-                if not row.get("response_scale") or not row.get("input_sha256"):
-                    raise ValueError(f"Missing training scale or input identity: {summary_file}")
+                check_cached_run(row, digest, parameters)
                 if int(row.get("observed_count", -1)) != observed_count:
-                    raise ValueError(f"observed_count 与目录不一致：{summary_file}")
+                    raise ValueError(f"observed_count mismatch: {summary_file}")
                 if int(row.get("seed", -1)) != seed:
-                    raise ValueError(f"seed 与目录不一致：{summary_file}")
+                    raise ValueError(f"seed mismatch: {summary_file}")
                 if int(row.get("mask_seed", -1)) != mask_seed:
-                    raise ValueError(f"mask_seed 与目录不一致：{summary_file}")
+                    raise ValueError(f"mask_seed mismatch: {summary_file}")
                 row["run_name"] = run_name
                 row["status"] = "summary_only"
                 rows.append(row)
     if missing_files:
         preview = "\n".join(str(path) for path in missing_files[:20])
         suffix = (
-            f"\n……另有 {len(missing_files) - 20} 个缺失文件"
+            f"\n... plus {len(missing_files) - 20} missing files"
             if len(missing_files) > 20
             else ""
         )
         raise FileNotFoundError(
-            "无法计算完整 mean ± std，以下实验结果缺失：\n"
+            "Cannot aggregate missing runs: \n"
             f"{preview}{suffix}"
         )
     return rows
@@ -264,18 +229,13 @@ def collect_existing_rows(args, observed_counts, seeds, mask_seeds):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--input",
-        type=Path,
-        default=Path(
-            "outputs/real_diffusion_wave/diffusion_wave_processed_wide.csv"
-        ),
-    )
-    parser.add_argument("--outdir", type=Path, default=Path("runs_zhenshi/real_diffusion_wave/train_holdout_multiseed"))
+    parser.add_argument("--input", "--data-root", type=Path, required=True)
+    parser.add_argument("--layout", type=Path, required=True)
+    parser.add_argument("--outdir", type=Path, default=Path("runs/real_sensors/multiseed"))
     parser.add_argument("--observed-counts", default="8,5,3")
     parser.add_argument("--seeds", default="42,43,44")
     parser.add_argument("--mask-seeds", default="0,1,2,3,4")
-    parser.add_argument("--model", default="ours_lite_v2")
+    parser.add_argument("--model", default="multiscale_bigru")
     parser.add_argument("--seq-len", type=int, default=96)
     parser.add_argument("--stride", type=int, default=32)
     parser.add_argument("--eval-stride", type=int, default=32)
@@ -289,24 +249,21 @@ def main():
     parser.add_argument("--loss", default="huber", choices=["l1", "mse", "huber"])
     parser.add_argument("--delta-loss-weight", type=float, default=0.8)
     parser.add_argument("--device", default="")
-    parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--stop-on-fail", action="store_true")
-    parser.add_argument(
-        "--summary-only",
-        action="store_true",
-        help="不训练，只严格读取已有 seed/mask 测试结果并重新计算 mean ± std。",
-    )
+    parser.add_argument("--summary-only", type=Path, metavar="SOURCE",
+                        help="Recompute statistics from validated SOURCE runs into a new output directory")
     args = parser.parse_args()
 
-    if not args.summary_only and not args.input.exists():
-        raise FileNotFoundError(f"输入文件不存在：{args.input}")
+    if not args.input.is_file():
+        raise FileNotFoundError(f"Missing input: {args.input}")
 
-    digest = None if args.summary_only else input_digest(args.input)
     observed_counts = parse_ints(args.observed_counts)
     seeds = parse_ints(args.seeds)
     mask_seeds = parse_ints(args.mask_seeds)
-    if not observed_counts or not seeds or not mask_seeds:
-        raise ValueError("observed-counts、seeds 和 mask-seeds 均不能为空。")
+    validate_runs(args.layout, observed_counts, [args.model])
+    if any(not values or len(set(values)) != len(values) for values in (seeds, mask_seeds)):
+        raise ValueError("Provide distinct, nonempty seed and mask-seed lists")
+    fresh_output(args.outdir)
     expected_runs_per_setting = len(seeds) * len(mask_seeds)
 
     if args.summary_only:
@@ -327,10 +284,6 @@ def main():
             args.outdir / "paper_mean_std.csv",
             paper_rows(aggregate_rows, seeds, mask_seeds),
         )
-        print(
-            f"[Done] 已基于每种设置 {expected_runs_per_setting} 次独立训练"
-            "重新计算 mean ± std。"
-        )
         print(f"[Paper] {args.outdir / 'paper_mean_std.csv'}")
         return
 
@@ -345,25 +298,13 @@ def main():
                 run_name = f"{args.model}_obs{obs}_seed{seed}_mask{mask_seed}"
                 run_dir = args.outdir / run_name
                 summary_file = run_dir / f"summary_{args.model}_obs{obs}_seed{seed}.csv"
-                done_file = run_dir / "DONE"
-                failed_file = run_dir / "FAILED"
                 print(f"\n===== [{idx}/{total}] {run_name} =====", flush=True)
 
-                if done_file.exists() and summary_file.exists() and not args.overwrite:
-                    row = read_summary(summary_file)
-                    check_cached_run(row, digest, run_parameters(args))
-                    row["run_name"] = run_name
-                    row["status"] = "skipped_done"
-                    all_rows.append(row)
-                    continue
-
-                run_dir.mkdir(parents=True, exist_ok=True)
-                if failed_file.exists():
-                    failed_file.unlink()
-
+                log_path = args.outdir / "logs" / f"{run_name}.log"
                 cmd = [
                     sys.executable,
-                    "experiments/real_sensors/train_real_sensor_holdout.py",
+                    "-m", "experiments.real_sensors.train_real_sensor_holdout",
+                    "--layout", str(args.layout),
                     "--input", str(args.input),
                     "--outdir", str(run_dir),
                     "--model", args.model,
@@ -387,16 +328,13 @@ def main():
                 if args.device:
                     cmd.extend(["--device", args.device])
 
-                (run_dir / "command.txt").write_text(" ".join(cmd), encoding="utf-8")
-                code = stream_command(cmd, run_dir / "train_subprocess.log")
+                code = stream_command(cmd, log_path)
                 if code == 0 and summary_file.exists():
-                    done_file.write_text("ok\n", encoding="utf-8")
                     row = read_summary(summary_file)
                     row["run_name"] = run_name
                     row["status"] = "done"
                     all_rows.append(row)
                 else:
-                    failed_file.write_text(f"exit_code={code}\n", encoding="utf-8")
                     all_rows.append({
                         "run_name": run_name,
                         "model": args.model,
@@ -405,11 +343,11 @@ def main():
                         "mask_seed": mask_seed,
                         "status": "failed",
                         "exit_code": code,
-                        "log_path": str(run_dir / "train_subprocess.log"),
+                        "log_path": str(log_path),
                     })
                     if args.stop_on_fail:
                         write_csv(args.outdir / "multi_seed_summary_partial.csv", all_rows)
-                        raise RuntimeError(f"实验失败：{run_name}")
+                        raise RuntimeError(f"Failed run: {run_name}")
 
                 write_csv(args.outdir / "multi_seed_summary_partial.csv", all_rows)
 
@@ -421,10 +359,7 @@ def main():
         args.outdir / "paper_mean_std.csv",
         paper_rows(aggregate_rows, seeds, mask_seeds),
     )
-    print(f"\n多 seed/mask 实验完成：{args.outdir}")
-    print(f"全部结果：{args.outdir / 'multi_seed_summary.csv'}")
-    print(f"汇总结果：{args.outdir / 'multi_seed_mean_std.csv'}")
-    print(f"论文表格：{args.outdir / 'paper_mean_std.csv'}")
+    print(f"Multi-seed summary: {args.outdir / 'multi_seed_mean_std.csv'}")
 
 
 if __name__ == "__main__":

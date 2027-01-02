@@ -12,7 +12,7 @@ from datasets.splits import read_partition
 from evaluation import eval_learned_sparse_mean_std as evaluation
 from evaluation.analyze_paired_performance import load_run, same_protocol
 from evaluation.receipts import matches_evaluation
-from experiments.ablations import run_ablation_combo_1pct as combo
+from experiments.ablations import run_ablations as combo
 from models.lno_fusion import WindAwareGCN
 from train import AmpHelper, PhysicsLoss, build_model, evaluate
 
@@ -85,21 +85,24 @@ def test_window_evaluation_matches_validation(tmp_path, monkeypatch):
                 "data_partition": read_partition(path)}, ckpt)
     args = ["evaluate", "--preset", "resnet", "--device", "cpu", "--grid-size", "16",
             "--seq-len", "2", "--data-root", str(path), "--checkpoint", str(ckpt),
-            "--outdir", str(tmp_path), "--batch-size", "2"]
+            "--batch-size", "2"]
     for cap, complete in [(1, "no"), (0, "yes")]:
-        monkeypatch.setattr(sys, "argv", args + ["--max-samples", str(cap)])
+        out = tmp_path / f"evaluation_{cap}"
+        monkeypatch.setattr(sys, "argv", args + ["--max-samples", str(cap), "--outdir", str(out)])
         evaluation.main()
-        with (tmp_path / "summary_mean_std.csv").open(encoding="utf-8") as stream:
+        with (out / "summary_mean_std.csv").open(encoding="utf-8") as stream:
             summary = next(csv.DictReader(stream))
         assert summary["sample_count_ok"] == complete
         assert summary["expected_samples"] == "2"
-        assert matches_evaluation(tmp_path / "summary_mean_std.csv", path, ckpt, split="test") == (cap == 0)
-    assert not matches_evaluation(tmp_path / "summary_mean_std.csv", path, ckpt, split="val")
-    info, pairs = load_run("resnet", tmp_path)
+        assert matches_evaluation(out / "summary_mean_std.csv", path, ckpt, split="test") == (cap == 0)
+    assert not matches_evaluation(out / "summary_mean_std.csv", path, ckpt, split="val")
+    with pytest.raises(FileExistsError):
+        evaluation.main()
+    info, pairs = load_run("resnet", out)
     assert set(pairs) == {("Sample_27", 0), ("Sample_28", 0)}
     with pytest.raises(ValueError, match="membership_sha256"):
         same_protocol(info, dict(info, membership_sha256="other"), "other")
-    with (tmp_path / "per_sample_metrics.csv").open(encoding="utf-8") as stream:
+    with (out / "per_sample_metrics.csv").open(encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream))
     assert [row["record"] for row in rows] == ["Sample_27", "Sample_28"]
     assert float(summary["RMSE_std"]) == pytest.approx(np.std([float(r["RMSE"]) for r in rows], ddof=1))
@@ -109,11 +112,11 @@ def test_window_evaluation_matches_validation(tmp_path, monkeypatch):
         for metric, index in (("RMSE", 1), ("MAE", 4), ("GradRMSE", 2), ("SSIM", 3)):
             assert metrics[index] == pytest.approx(float(summary[metric + "_mean"]), abs=1e-5)
     monkeypatch.setenv("LIFT_SPLIT_POLICY", "records")
-    assert not matches_evaluation(tmp_path / "summary_mean_std.csv", path, ckpt, split="test")
+    assert not matches_evaluation(out / "summary_mean_std.csv", path, ckpt, split="test")
 
 
 def test_dm_plot_scans_only_the_requested_holdout():
-    from visualization.viz_final_comparison_1pct import iter_dmpigcn_graph_samples
+    from visualization.viz_comparison import iter_dmpigcn_graph_samples
 
     bundle = {part: {"graph_samples": [part]} for part in ("train", "valid", "test")}
     assert iter_dmpigcn_graph_samples(bundle, "test") == ["test"]
@@ -123,7 +126,7 @@ def test_dm_plot_scans_only_the_requested_holdout():
 
 
 def test_driver_reports_failure_after_remaining_tasks(monkeypatch, tmp_path):
-    from experiments.simulation import run_mambano_sparse_ratios_smooth as driver
+    from experiments.simulation import run_lift as driver
 
     seen = []
 

@@ -33,7 +33,7 @@ class TimeMeanGasDataset(Dataset):
     def __init__(self, h5_path: Path, split: str, max_samples: int = 0):
         self.h5_path = Path(h5_path)
         if not self.h5_path.exists():
-            raise FileNotFoundError(f"找不到 H5 数据文件: {self.h5_path}")
+            raise FileNotFoundError(f"Missing HDF5 file: {self.h5_path}")
         with h5py.File(self.h5_path, "r") as f:
             names = sample_keys(f)
             partitions, self.data_partition = partition_samples(f, names, split_policy())
@@ -42,7 +42,7 @@ class TimeMeanGasDataset(Dataset):
         if max_samples and max_samples > 0:
             keys = keys[:max_samples]
         if not keys:
-            raise ValueError(f"{split} split 没有可用样本")
+            raise ValueError(f"{split} split has no samples")
         self.keys = keys
         self.reader = None
 
@@ -59,7 +59,7 @@ class TimeMeanGasDataset(Dataset):
         group = self.reader[key]
         full = read_h5_tensor(group["full_concentration"]).float()
         if full.dim() != 3:
-            raise ValueError(f"{key}/full_concentration 需要是 [T,H,W]，当前是 {tuple(full.shape)}")
+            raise ValueError(f"{key}/full_concentration expected [T,H,W], got {tuple(full.shape)}")
         field = full.mean(dim=0, keepdim=True)
         src_mask = read_h5_tensor(group["source_mask"]).float()
         if src_mask.dim() == 2:
@@ -188,7 +188,7 @@ def pretrain_reconstructor(args, reconstructor, train_loader, val_loader, device
         losses = []
         iterator = tqdm(
             train_loader,
-            desc=f"重建器预训练 {epoch}/{args.pretrain_epochs}",
+            desc=f"Reconstructor pretraining {epoch}/{args.pretrain_epochs}",
             dynamic_ncols=True,
             leave=False,
             disable=args.disable_progress,
@@ -359,7 +359,7 @@ def train_policy(args, reconstructor, policy, train_loader, val_loader, device):
         rewards_all = []
         iterator = tqdm(
             train_loader,
-            desc=f"PPO策略训练 {epoch}/{args.policy_epochs}",
+            desc=f"PPO training {epoch}/{args.policy_epochs}",
             dynamic_ncols=True,
             leave=False,
             disable=args.disable_progress,
@@ -427,7 +427,7 @@ def evaluate_selector(
     trajectory_rows = []
     iterator = tqdm(
         loader,
-        desc=f"评估 {method}",
+        desc=f"Evaluate {method}",
         dynamic_ncols=True,
         leave=False,
         disable=args.disable_progress or not show_progress,
@@ -494,7 +494,7 @@ def evaluate_selector(
                 scores = field.flatten(1).masked_fill(obs_mask.flatten(1) > 0.5, -1e9)
                 action = torch.argmax(scores, dim=1)
             else:
-                raise ValueError(f"未知方法: {method}")
+                raise ValueError(f"Unknown method: {method}")
             obs_mask, obs_value = add_actions_to_observation(field, obs_mask, obs_value, action)
             pred_after, pred_src_after = reconstructor(obs_mask, obs_value, wind)
             if record_trajectory:
@@ -554,8 +554,8 @@ def serializable_args(args) -> dict:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", type=Path, required=True)
-    parser.add_argument("--outdir", type=Path, default=Path("runs_active_sampling/time_mean"))
+    parser.add_argument("--data-root", "--data", dest="data", type=Path, required=True)
+    parser.add_argument("--outdir", type=Path, default=Path("runs/active_sampling"))
     parser.add_argument("--init-points", type=int, default=3)
     parser.add_argument("--budget", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -588,21 +588,23 @@ def main():
     args = parser.parse_args()
 
     if args.init_points <= 0:
-        raise ValueError("--init-points 必须大于 0")
+        raise ValueError("--init-points must exceed 0")
     if args.budget <= 0:
-        raise ValueError("--budget 必须大于 0")
+        raise ValueError("--budget must exceed 0")
     if not 0.0 <= args.gamma <= 1.0:
-        raise ValueError("--gamma 必须位于 [0, 1]")
+        raise ValueError("--gamma must lie in [0, 1]")
     if not 0.0 <= args.gae_lambda <= 1.0:
-        raise ValueError("--gae-lambda 必须位于 [0, 1]")
+        raise ValueError("--gae-lambda must lie in [0, 1]")
     if args.ppo_epochs <= 0:
-        raise ValueError("--ppo-epochs 必须大于 0")
+        raise ValueError("--ppo-epochs must exceed 0")
     if args.ppo_clip <= 0:
-        raise ValueError("--ppo-clip 必须大于 0")
+        raise ValueError("--ppo-clip must exceed 0")
 
     seed_all(args.seed)
     device = torch.device(args.device)
     args.outdir.mkdir(parents=True, exist_ok=True)
+    if any(args.outdir.iterdir()):
+        raise FileExistsError(f"Select an empty output directory: {args.outdir}")
 
     train_ds = TimeMeanGasDataset(args.data, "train", args.max_train_samples)
     val_ds = TimeMeanGasDataset(args.data, "val", args.max_val_samples)
@@ -653,7 +655,7 @@ def main():
         json.dumps(serializable_args(args), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    print(f"写出结果到: {args.outdir}", flush=True)
+    print(f"Writing results to: {args.outdir}", flush=True)
 
 
 if __name__ == "__main__":

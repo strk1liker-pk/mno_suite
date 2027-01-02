@@ -125,15 +125,12 @@ def build_model(algo: str, in_ch: int, out_ch: int, img_size: int, arch: dict, d
     if algo == "pinn":
         if GasPINN is None:
             raise ImportError("Could not import GasPINN from models.pinn_2d")
-        # 映射参数：
-        # embed_dim -> hidden_dim (PINN的隐藏层宽度)
-        # depth -> depth (PINN的层数)
         return GasPINN(
             in_ch=in_ch,
             out_ch=out_ch,
             grid_size=img_size,
-            hidden_dim=arch.get("embed_dim", 128), # 默认 128
-            depth=arch.get("depth", 6)            # 默认 6 层
+            hidden_dim=arch.get("embed_dim", 128),
+            depth=arch.get("depth", 6)
         ).to(device)
 
     raise ValueError(f"Unknown algo: {algo}")

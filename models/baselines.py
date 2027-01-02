@@ -2,7 +2,6 @@ import torch
 import torch.nn as nn
 
 # =====================================================================
-# 1. 纯 ConvLSTM (经典时空预测基准)
 # =====================================================================
 class ConvLSTMCell(nn.Module):
     def __init__(self, input_dim, hidden_dim, kernel_size=3):
@@ -27,16 +26,12 @@ class ConvLSTM_Baseline(nn.Module):
     def __init__(self, in_ch, out_ch, hidden_dim=64):
         super().__init__()
         self.hidden_dim = hidden_dim
-        # 降维特征提取
         self.encoder = nn.Sequential(nn.Conv2d(in_ch, hidden_dim, 3, padding=1), nn.GELU())
-        # LSTM 时序推演
         self.lstm_cell = ConvLSTMCell(hidden_dim, hidden_dim)
-        # 双头输出 (浓度与源项)
         self.head_c = nn.Conv2d(hidden_dim, out_ch, 1)
         self.head_src = nn.Conv2d(hidden_dim, 1, 1)
 
     def forward(self, x, *args, **kwargs):
-        # 兼容 5D 输入: [B, T, C, H, W]
         B, T, C, H, W = x.shape
         h, c = torch.zeros(B, self.hidden_dim, H, W, device=x.device), torch.zeros(B, self.hidden_dim, H, W, device=x.device)
         out_c, out_src = [], []

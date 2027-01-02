@@ -48,19 +48,14 @@ class RecFNOModel(nn.Module):
     def __init__(self, in_channels: int, out_channels: int,
                  modes1: int = 16, modes2: int = 16, width: int = 64):
         super().__init__()
-        # FNO2d 会在单通道观测特征上拼接两个坐标通道。
         self.lift = nn.Conv2d(in_channels, 1, kernel_size=1)  # (B,1,H,W)
 
-        # RecFNO 主干
         self.backbone = _FNO2d(modes1=modes1, modes2=modes2, width=width)
 
-        # 主输出头：把 (B,H,W,1) → (B,out,H,W)
         self.head = _RecFNOHead(in_ch=1, out_ch=out_channels)
 
-        # 源热图分支：由 pred_c 生成 1 通道 logits，供 BCE-with-Logits
         self.src_head = nn.Conv2d(out_channels, 1, kernel_size=1)
 
-        # 兼容占位
         self.register_buffer("beta_raw", torch.zeros(()))
         self.topk_alpha = 0.0
         self.topk_max   = 0
@@ -70,17 +65,15 @@ class RecFNOModel(nn.Module):
         B, T, C, H, W = x.shape
         out_c, out_src = [], []
 
-        # 逐帧调用二维算子，降低单次前向的峰值显存。
         for t in range(T):
             x_t = x[:, t, ...]
-            # 适应 FNO 的输入格式 [B, H, W, 1]
             x_lifted = self.lift(x_t).permute(0, 2, 3, 1)
 
             with torch.amp.autocast('cuda', enabled=False):
                 y_t = self.backbone(x_lifted.float())
 
             if y_t.dim() == 4 and y_t.shape[-1] == 1:
-                y_t = y_t.permute(0, 3, 1, 2) # 回到 [B, 1, H, W]
+                y_t = y_t.permute(0, 3, 1, 2)
 
             pred_c_t = self.head(y_t)
             pred_src_t = self.src_head(pred_c_t)
@@ -88,7 +81,6 @@ class RecFNOModel(nn.Module):
             out_c.append(pred_c_t)
             out_src.append(pred_src_t)
 
-        # 拼装回 5D 时空张量 [B, T, C, H, W]
         pred_c = torch.stack(out_c, dim=1)
         pred_src_logit = torch.stack(out_src, dim=1)
 

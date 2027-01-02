@@ -27,7 +27,7 @@ def load_prior(path, dataset, grid_size, seq_len, device):
     blob = torch.load(path, map_location="cpu", weights_only=True)
     check_partition(blob, dataset.data_partition)
     if "state_dict" not in blob or "data_root" not in blob:
-        raise ValueError("Expected an AVBP prior with state_dict and data_root")
+        raise ValueError("Expected a diffusion checkpoint with state_dict and data_root")
     if blob.get("seq_len", seq_len) != seq_len or blob.get("grid_size", grid_size) != grid_size:
         raise ValueError("Diffusion prior and reconstruction input dimensions differ")
     from diffusers import DDPMScheduler

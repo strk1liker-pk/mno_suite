@@ -1,4 +1,6 @@
 import csv
+import json
+from pathlib import Path
 import math
 import sys
 
@@ -7,19 +9,31 @@ import numpy as np
 import pytest
 import torch
 
-from datasets.preparation.generate_avbp_resolution_generalization import create_dataset
-from datasets.real_responses import SENSORS, check_cached_run, fit_response_scale, normalize_responses
+from datasets.preparation.generate_resolutions import create_dataset
+from datasets.real_responses import check_cached_run, fit_response_scale, load_layout, normalize_responses, sensor_ids
 from datasets.time_variant_gas import TimeVariantGasDataset
 from evaluation import analyze_paired_performance as paired
 from evaluation.eval_traditional_sparse_baselines import traditional_metrics
-from evaluation.summarize_paper_mean_std import collect_learned
+from evaluation.summarize_metrics import collect_learned
 from experiments.real_sensors import train_real_sensor_holdout as temporal
 from experiments.real_sensors.run_real_sensor_holdout_sweep import score_row
-from tools import preprocess_diffusion_wave as prep
+from tools import preprocess_sensors as prep
 from train import compute_grad_rmse, compute_source_distance, sample_metrics, source_loss, source_metrics
 from training.pde_loss import calculate_gas_pde_loss
-from visualization.viz_final_comparison_1pct import color_from_scheme, parse_time_indices
+from visualization.viz_comparison import color_from_scheme, parse_time_indices
 
+
+EXAMPLE_LAYOUT = Path(__file__).resolve().parents[1] / "configs" / "sensor_layout_example.json"
+SENSORS = sensor_ids(load_layout(EXAMPLE_LAYOUT, allow_example=True))
+
+
+def test_example_is_not_a_real_layout(tmp_path):
+    with pytest.raises(ValueError, match="interface tests"):
+        load_layout(EXAMPLE_LAYOUT)
+    duplicate = tmp_path / "layout.json"
+    duplicate.write_text(json.dumps({"sensors": [{"id": "x", "xy": [0, 0]}] * 2}), encoding="utf-8")
+    with pytest.raises(ValueError, match="unique"):
+        load_layout(duplicate)
 
 def test_target_changes_do_not_change_inputs(tmp_path):
     path = tmp_path / "probes.h5"
@@ -46,36 +60,67 @@ def test_target_changes_do_not_change_inputs(tmp_path):
 
 def test_response_scale_uses_only_training_releases():
     rows = [{f"gas_{sensor}_rel": value for sensor in SENSORS} for value in (-2., 1., 100.)]
-    scale = fit_response_scale(rows[:2])
-    normalize_responses(rows, scale)
-    assert scale == 2 and rows[-1]["gas_1001_norm"] == 50
+    scale = fit_response_scale(rows[:2], SENSORS)
+    normalize_responses(rows, scale, SENSORS)
+    assert scale == 2 and rows[-1]["gas_a_norm"] == 50
     with pytest.raises(ValueError):
-        fit_response_scale([{"gas_1001_norm": 1.}])
+        fit_response_scale([{"gas_a_norm": 1.}], SENSORS)
 
 
 def test_preprocessing_excludes_calibration_and_identifiers(tmp_path, monkeypatch):
-    rows = [dict(Scan=i, Time=f"01/01/2026 00:00:0{i}:000",
-                 **{f"{ch} (VDC)": i for ch in prep.GAS_CHANNELS + [prep.WIND_DIR, prep.WIND_SPEED]})
-            for i in range(4)]
+    layout = load_layout(EXAMPLE_LAYOUT, allow_example=True)
+    layout["wind_direction_deg"].update(scale=2, offset=1)
+    rows = [dict(seconds=i, direction=i, speed=i,
+                 **{sensor["column"]: i for sensor in layout["sensors"]}) for i in range(4)]
     monkeypatch.setattr(prep, "read_first_sheet", lambda _: (rows[0], rows))
-    processed, summary = prep.preprocess_file(tmp_path / "release.xlsx", 2)
+    processed, summary = prep.preprocess_file(tmp_path / "release.xlsx", 2, layout)
+    assert processed[0]["wind_direction_deg"] == 5
     assert len(processed) == 2
-    assert processed[0]["gas_1001_rel"] == 1.5
-    assert not {"gas_1001_norm", "gas_1001_vdc", "source_file", "time_raw"}.intersection(processed[0])
+    assert processed[0]["gas_a_rel"] == 1.5
+    assert not {"gas_a_norm", "gas_a_vdc", "source_file", "time_raw"}.intersection(processed[0])
     assert "source_file" not in summary
 
 
+def test_preprocess_csv_command(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    layout = tmp_path / "layout.json"
+    config = load_layout(EXAMPLE_LAYOUT, allow_example=True)
+    config["example_only"] = False
+    config["sensors"] = [{"id": f"s{i}", "xy": [i / 4, .3], "column": f"col{i}"} for i in range(4)]
+    layout.write_text(json.dumps(config), encoding="utf-8")
+    with (raw / "any_name.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["seconds", "direction", "speed", "col0", "col1", "col2", "col3"])
+        writer.writerows([t, 45, 3, t, t, t, t] for t in range(6))
+    out = tmp_path / "prepared"
+    monkeypatch.setattr(sys, "argv", ["prepare", "--data-root", str(raw), "--layout", str(layout),
+                                     "--baseline-rows", "2", "--outdir", str(out)])
+    prep.main()
+    with (out / "sensor_readings.csv").open(encoding="utf-8-sig") as stream:
+        records = list(csv.DictReader(stream))
+    assert len(records) == 4
+    assert records[0]["experiment_id"] == "release_000001"
+    assert float(records[0]["gas_s3_rel"]) == 1.5
+    with pytest.raises(FileExistsError):
+        prep.main()
+
+
 def test_validation_sweep_never_constructs_test_windows(tmp_path, monkeypatch):
-    rows = [dict(experiment_id=f"e{i}", time_sec=t, wind_dir_1021_vdc=t, wind_speed_1022_vdc=t,
+    layout = tmp_path / "layout.json"
+    layout.write_text(json.dumps({"sensors": [{"id": s, "xy": [i / len(SENSORS), .5]}
+                                               for i, s in enumerate(SENSORS)]}), encoding="utf-8")
+    rows = [dict(experiment_id=f"e{i}", time_sec=t, wind_direction_deg=t, wind_speed=t,
                  **{f"gas_{ch}_rel": t + 1 for ch in SENSORS}) for i in range(3) for t in range(4)]
     # The test release has neither usable windows nor response values.
     rows.append({"experiment_id": "e3", "time_sec": 0})
     temporal.write_csv(tmp_path / "data.csv", rows)
     monkeypatch.setattr(sys, "argv", ["trainer", "--input", str(tmp_path / "data.csv"),
-        "--outdir", str(tmp_path), "--validation-only", "--model", "ours_lite_v2",
+        "--layout", str(layout), "--observed-count", "2",
+        "--outdir", str(tmp_path / "validation"), "--validation-only", "--model", "multiscale_bigru",
         "--epochs", "1", "--device", "cpu", "--seq-len", "4", "--hidden-dim", "8"])
     temporal.main()
-    row = paired.read_one(next(tmp_path.glob("validation_*.csv")))
+    row = paired.read_one(next((tmp_path / "validation").glob("validation_*.csv")))
     assert not any(k.startswith("test_") for k in row)
     assert score_row(row) == float(row["val_rmse"])
     check_cached_run(row, row["input_sha256"], {"hidden_dim": 8})
@@ -112,6 +157,8 @@ def test_paired_analysis_counts_runs_not_layouts(tmp_path, monkeypatch):
     row = paired.read_one(tmp_path / "paired_significance.csv")
     assert (row["n_windows"], row["n_pairs"], row["unit"]) == ("4", "2", "les_run")
     assert float(row["baseline_mean"]) == 5.
+    with pytest.raises(FileExistsError, match="already exist"):
+        paired.main()
     base[0]["les_run_id"] = "c"
     with pytest.raises(ValueError, match="mismatch"):
         paired.main()
@@ -119,8 +166,10 @@ def test_paired_analysis_counts_runs_not_layouts(tmp_path, monkeypatch):
         for d in [ref, base]:
             for item in d.values():
                 item["les_run_id"] = run
+        dest = tmp_path / (run or "unknown")
+        monkeypatch.setattr(sys, "argv", [*sys.argv[:-1], str(dest)])
         paired.main()
-        row = paired.read_one(tmp_path / "paired_significance.csv")
+        row = paired.read_one(dest / "paired_significance.csv")
         for key in ("paired_t_p_holm", "wilcoxon_p_holm", "ci95_low", "ci95_high"):
             assert math.isnan(float(row[key]))
 

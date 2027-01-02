@@ -9,49 +9,35 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-
-RATIO_ORDER = {
-    "0p5pct": 0,
-    "1pct": 1,
-    "2pct": 2,
-    "5pct": 3,
-    "10pct": 4,
-    "15pct": 5,
-    "20pct": 6,
-}
-
-
-def ratio_key(path: Path) -> int:
-    name = path.stem
-    for key, order in RATIO_ORDER.items():
-        if f"_{key}" in name:
-            return order
-    return 999
-
-
-def find_files(data_dir: Path) -> list[Path]:
-    files = sorted(data_dir.glob("avbp_structured_dataset_128_sparse_*.h5"), key=ratio_key)
-    if not files:
-        raise FileNotFoundError(f"没有找到稀疏率 H5 文件: {data_dir}")
-    return files
+from datasets.paths import add_data_options, sample_path
+from datasets.splits import sample_keys
+from visualization._inputs import check_outputs, frame_indices, input_file
 
 
 def load_sample(path: Path, sample_idx: int):
-    key = f"Sample_{sample_idx:05d}"
-    with h5py.File(path, "r") as f:
-        if key not in f:
-            keys = sorted(k for k in f.keys() if k.startswith("Sample_"))
-            if not keys:
-                raise RuntimeError(f"{path} 中没有 Sample_XXXXX")
-            key = keys[0]
-
+    with h5py.File(input_file(path), "r") as f:
+        keys = sample_keys(f)
+        if sample_idx not in keys:
+            raise KeyError(f"{path}: no sample with id {sample_idx}")
+        key = keys[sample_idx]
+        for name in ("full_concentration", "sparse_coords", "sparse_values"):
+            if name not in f[key]:
+                raise ValueError(f"{path}: missing {key}/{name}")
         g = f[key]
         gt = g["full_concentration"][:].astype(np.float32)
-        coords = g["sparse_coords"][:].astype(np.int32)
+        coords = g["sparse_coords"][:]
         values = g["sparse_values"][:].astype(np.float32)
         attrs = dict(f.attrs)
 
-    return key, gt, coords, values, attrs
+    if gt.ndim != 3 or not gt.size or coords.ndim != 2 or coords.shape[1] != 2 or not coords.size:
+        raise ValueError(f"{path}:{key}: expected fields [T,H,W] and pixel coordinates [N,2]")
+    if values.shape != (len(gt), len(coords), 1):
+        raise ValueError(f"{path}:{key}: expected sparse_values [T,N,1]")
+    if not all(np.isfinite(a).all() for a in (coords, gt, values)):
+        raise ValueError(f"{path}:{key}: nonfinite data")
+    if (coords != np.floor(coords)).any() or (coords < 0).any() or (coords >= (gt.shape[2], gt.shape[1])).any():
+        raise ValueError(f"{path}:{key}: invalid pixel coordinates")
+    return key, gt, coords.astype(np.intp), values, attrs
 
 
 def ratio_label(path: Path, coords: np.ndarray, attrs: dict, h: int, w: int) -> str:
@@ -59,7 +45,7 @@ def ratio_label(path: Path, coords: np.ndarray, attrs: dict, h: int, w: int) -> 
     attr_ratio = attrs.get("sparsity_ratio_percent", None)
     if attr_ratio is not None:
         ratio = float(attr_ratio)
-    return f"{path.stem.replace('avbp_structured_dataset_128_sparse_', '')} | N={coords.shape[0]} | {ratio:.3f}%"
+    return f"{path.stem} | N={coords.shape[0]} | {ratio:.3f}%"
 
 
 def scatter_style(n_points: int):
@@ -74,11 +60,7 @@ def scatter_style(n_points: int):
     return 0.35, 0.32
 
 
-def plot_ratio_grid(files: list[Path], outdir: Path, sample_idx: int, time_idx: int, vmax_percentile: float):
-    loaded = []
-    for path in files:
-        key, gt, coords, values, attrs = load_sample(path, sample_idx)
-        loaded.append((path, key, gt, coords, values, attrs))
+def plot_ratio_grid(loaded, outdir: Path, sample_idx: int, time_idx: int, vmax_percentile: float):
 
     h, w = loaded[0][2].shape[-2:]
     vmax = np.percentile(loaded[0][2][time_idx], vmax_percentile)
@@ -110,15 +92,15 @@ def plot_ratio_grid(files: list[Path], outdir: Path, sample_idx: int, time_idx: 
     fig.suptitle(f"GT with sparse sensors | {loaded[0][1]} | t={time_idx}", fontsize=12)
     fig.colorbar(last_im, ax=axes.ravel().tolist(), shrink=0.82, label="Concentration")
     out = outdir / f"sparse_ratio_grid_sample{sample_idx:05d}_t{time_idx}.png"
+    check_outputs(out)
     fig.savefig(out, dpi=220)
     plt.close(fig)
     print(f"[Saved] {out}")
 
 
-def plot_one_file(path: Path, outdir: Path, sample_idx: int, time_indices: list[int], vmax_percentile: float):
-    key, gt, coords, values, attrs = load_sample(path, sample_idx)
+def plot_one_file(sample, out: Path, time_indices: list[int], vmax_percentile: float):
+    path, key, gt, coords, values, attrs = sample
     h, w = gt.shape[-2:]
-    time_indices = [t for t in time_indices if 0 <= t < gt.shape[0]]
     vmax = max(float(np.percentile(gt[time_indices], vmax_percentile)), 1e-8)
 
     fig, axes = plt.subplots(len(time_indices), 3, figsize=(9.2, 2.7 * len(time_indices)), constrained_layout=True)
@@ -160,7 +142,7 @@ def plot_one_file(path: Path, outdir: Path, sample_idx: int, time_indices: list[
     fig.colorbar(last_gt, ax=axes[:, :2].ravel().tolist(), shrink=0.82, label="GT concentration")
     fig.colorbar(last_sparse, ax=axes[:, 2].ravel().tolist(), shrink=0.82, label="Sparse value")
 
-    out = outdir / f"{path.stem}_sample{sample_idx:05d}.png"
+    check_outputs(out)
     fig.savefig(out, dpi=220)
     plt.close(fig)
     print(f"[Saved] {out}")
@@ -168,31 +150,40 @@ def plot_one_file(path: Path, outdir: Path, sample_idx: int, time_indices: list[
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--data-dir",
-        type=str,
-        required=True,
-        help="包含 avbp_structured_dataset_128_sparse_*.h5 的文件夹",
-    )
-    parser.add_argument("--outdir", type=str, default="viz_sparse_ratio_datasets")
+    add_data_options(parser)
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--ratios", nargs="+", default=["1pct"])
+    parser.add_argument("--grid-size", type=int, default=128)
+    parser.add_argument("--outdir", type=Path, default=Path("runs/visualization/layouts"))
     parser.add_argument("--sample-idx", type=int, default=0)
     parser.add_argument("--time-indices", type=int, nargs="+", default=[0, 2, 4, 7])
     parser.add_argument("--summary-time", type=int, default=0)
     parser.add_argument("--vmax-percentile", type=float, default=99.5)
     args = parser.parse_args()
 
-    data_dir = Path(args.data_dir)
-    outdir = Path(args.outdir)
+    if args.data_root is not None and len(args.ratios) != 1:
+        parser.error("Use --data-dir and --data-template for multiple sampling ratios")
+    files = [input_file(sample_path(args.data_dir, ratio, args.data_template,
+                                    data_root=args.data_root, grid_size=args.grid_size))
+             for ratio in args.ratios]
+    if len({p.resolve() for p in files}) != len(files):
+        parser.error("Each sampling ratio needs a distinct file")
+    outdir = args.outdir
     outdir.mkdir(parents=True, exist_ok=True)
 
-    files = find_files(data_dir)
-    print("[Files]")
-    for path in files:
-        print(" ", path)
-
-    plot_ratio_grid(files, outdir, args.sample_idx, args.summary_time, args.vmax_percentile)
-    for path in files:
-        plot_one_file(path, outdir, args.sample_idx, args.time_indices, args.vmax_percentile)
+    loaded = []
+    outputs = []
+    for index, path in enumerate(files):
+        key, gt, coords, values, attrs = load_sample(path, args.sample_idx)
+        frame_indices([args.summary_time, *args.time_indices], len(gt))
+        if loaded and not np.array_equal(loaded[0][2], gt):
+            raise ValueError(f"{path}:{key}: ground truth differs across sampling ratios")
+        loaded.append((path, key, gt, coords, values, attrs))
+        outputs.append(outdir / f"{index:02d}_{path.stem}_sample{args.sample_idx:05d}.png")
+    check_outputs(*outputs)
+    plot_ratio_grid(loaded, outdir, args.sample_idx, args.summary_time, args.vmax_percentile)
+    for sample, output in zip(loaded, outputs):
+        plot_one_file(sample, output, args.time_indices, args.vmax_percentile)
 
 
 if __name__ == "__main__":

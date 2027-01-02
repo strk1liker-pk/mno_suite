@@ -1,50 +1,29 @@
 from __future__ import annotations
 
 import argparse
-import codecs
 import csv
 import math
-import os
-import signal
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-
-from evaluation.receipts import matches_evaluation
 from statistics import mean, stdev
 
+from datasets.paths import add_data_options, ratio_paths, require_file
+from datasets.splits import check_partition, read_partition
+from evaluation.receipts import matches_evaluation
 
-DATA_ROOT = Path(
-    "data/avbp_structured_dataset_128_sparse_1pct.h5"
-)
-OUTDIR = Path("runs_avbp/lift_sensitivity")
+
+OUTDIR = Path("runs/ablations/sensitivity")
 DEFAULT_PDE_WEIGHT = 0.04
 DEFAULT_DIFF_WEIGHT = 0.02
-OOM_TEXT = (
-    "out of memory",
-    "cuda error: out of memory",
-    "cuda out of memory",
-    "cublas_status_alloc_failed",
-)
-CUDA_UNAVAILABLE_TEXT = (
-    "no cuda runtime is found",
-    "cuda is unavailable",
-    "cuda 不可用",
-    "can't initialize nvml",
-    "expected u.is_cuda() to be true",
-)
 REPORT_METRICS = ("RMSE", "MAE", "GradRMSE", "SSIM")
-
-
-class CudaUnavailableError(RuntimeError):
-    """Raised when a CUDA-only sensitivity task loses access to the GPU."""
 
 
 def parse_float_list(text: str) -> list[float]:
     values = [float(item.strip()) for item in text.split(",") if item.strip()]
-    if not values or any(value < 0 for value in values):
+    if not values or any(not math.isfinite(value) or value < 0 for value in values):
         raise ValueError("multipliers must be a non-empty list of non-negative values")
     return values
 
@@ -83,123 +62,11 @@ class Experiment:
         return f"{self.condition}_seed{self.seed}"
 
 
-def stop_process(process: subprocess.Popen[bytes]) -> None:
-    if process.poll() is not None:
-        return
-    try:
-        if os.name == "posix":
-            os.killpg(process.pid, signal.SIGTERM)
-        else:
-            process.terminate()
-        process.wait(timeout=10)
-    except (ProcessLookupError, subprocess.TimeoutExpired):
-        if process.poll() is None:
-            if os.name == "posix":
-                os.killpg(process.pid, signal.SIGKILL)
-            else:
-                process.kill()
-            process.wait()
+def execute(command: list[str], dry_run: bool) -> None:
+    print("[Run]", subprocess.list2cmdline(command), flush=True)
+    if not dry_run:
+        subprocess.run(command, check=True)
 
-
-def run_streamed(command: list[str], log_path: Path, dry_run: bool) -> tuple[int, str]:
-    print("[RUN]", " ".join(command), flush=True)
-    if dry_run:
-        return 0, ""
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env["MKL_THREADING_LAYER"] = "GNU"
-    env.pop("MKL_SERVICE_FORCE_INTEL", None)
-    process = subprocess.Popen(
-        command,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    tail = ""
-    assert process.stdout is not None
-    try:
-        with log_path.open("a", encoding="utf-8", newline="") as stream:
-            stream.write(f"\n{'=' * 100}\ncommand={' '.join(command)}\n")
-            while True:
-                chunk = process.stdout.read1(4096)
-                if not chunk:
-                    break
-                output = decoder.decode(chunk)
-                print(output, end="", flush=True)
-                stream.write(output)
-                stream.flush()
-                tail = (tail + output.lower())[-200_000:]
-            final_output = decoder.decode(b"", final=True)
-            if final_output:
-                print(final_output, end="", flush=True)
-                stream.write(final_output)
-                tail = (tail + final_output.lower())[-200_000:]
-    except KeyboardInterrupt:
-        stop_process(process)
-        raise
-    return process.wait(), tail
-
-
-def is_oom(code: int, output: str) -> bool:
-    return code in (-9, 137) or any(pattern in output for pattern in OOM_TEXT)
-
-
-def is_cuda_unavailable(output: str) -> bool:
-    return any(pattern in output for pattern in CUDA_UNAVAILABLE_TEXT)
-
-
-def cuda_probe() -> tuple[bool, str]:
-    """Check CUDA in the exact Python environment used by child processes."""
-    command = [
-        sys.executable,
-        "-c",
-        (
-            "import torch; "
-            "ok=torch.cuda.is_available() and torch.cuda.device_count()>0; "
-            "print(f'torch={torch.__version__} torch_cuda={torch.version.cuda} '"
-            "f'available={torch.cuda.is_available()} devices={torch.cuda.device_count()}'); "
-            "raise SystemExit(0 if ok else 2)"
-        ),
-    ]
-    env = os.environ.copy()
-    env["MKL_THREADING_LAYER"] = "GNU"
-    env.pop("MKL_SERVICE_FORCE_INTEL", None)
-    completed = subprocess.run(
-        command,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    return completed.returncode == 0, completed.stdout.strip()
-
-
-def require_cuda(args: argparse.Namespace, stage: str) -> None:
-    """Wait briefly for CUDA, then stop without consuming the remaining task plan."""
-    if args.dry_run or not str(args.device).startswith("cuda"):
-        return
-    started = time.time()
-    while True:
-        ready, detail = cuda_probe()
-        if ready:
-            print(f"[CUDA Ready] stage={stage} | {detail}", flush=True)
-            return
-        elapsed = time.time() - started
-        if elapsed >= args.cuda_wait_timeout:
-            raise CudaUnavailableError(
-                f"CUDA unavailable before {stage}; waited={duration(elapsed)} | {detail}"
-            )
-        remaining = args.cuda_wait_timeout - elapsed
-        print(
-            f"[CUDA Wait] stage={stage} elapsed={duration(elapsed)} "
-            f"remaining={duration(remaining)} | {detail}",
-            flush=True,
-        )
-        time.sleep(min(args.cuda_poll_interval, max(1.0, remaining)))
 
 
 def checkpoint_paths(run_dir: Path, run_name: str) -> tuple[Path, Path]:
@@ -214,21 +81,19 @@ def train_command(
     args: argparse.Namespace,
     experiment: Experiment,
     run_dir: Path,
-    batch_size: int,
-    grad_accum_steps: int,
     resume: Path | None,
 ) -> list[str]:
     run_name = experiment.run_id
     command = [
-        sys.executable, "-u", "train.py",
+        sys.executable, "-u", "-m", "train",
         "--algo", "mambano",
         "--mambano-backbone", "modified",
-        "--grid-size", "128",
+        "--grid-size", str(args.grid_size),
         "--data-root", str(args.data_root),
         "--epochs", str(args.epochs),
         "--training-samples", str(args.training_samples),
-        "--batch-size", str(batch_size),
-        "--grad-accum-steps", str(grad_accum_steps),
+        "--batch-size", str(args.train_batch_size),
+        "--grad-accum-steps", str(args.grad_accum_steps),
         "--seq_len", str(args.seq_len),
         "--stride", str(args.stride),
         "--num-workers", str(args.num_workers),
@@ -284,14 +149,15 @@ def eval_command(
     experiment: Experiment,
     checkpoint: Path,
     outdir: Path,
-    batch_size: int,
 ) -> list[str]:
     return [
-        sys.executable, "-u", "evaluation/eval_learned_sparse_mean_std.py",
+        sys.executable, "-u", "-m", "evaluation.eval_learned_sparse_mean_std",
         "--preset", "ours",
         "--model-name", experiment.run_id,
         "--algo", "mambano",
-        "--ratio", "1pct",
+        "--ratio", args.ratio,
+        "--grid-size", str(args.grid_size),
+        "--c-activation", "identity",
         "--data-root", str(args.data_root),
         "--checkpoint", str(checkpoint),
         "--outdir", str(outdir),
@@ -299,7 +165,7 @@ def eval_command(
         "--training-samples", str(args.training_samples),
         "--seq-len", str(args.seq_len),
         "--stride", str(args.stride),
-        "--batch-size", str(batch_size),
+        "--batch-size", str(args.eval_batch_size),
         "--num-workers", str(args.eval_num_workers),
         "--embed-dim", str(args.embed_dim),
         "--depth", str(args.depth),
@@ -311,99 +177,36 @@ def eval_command(
     ]
 
 
-def train_and_evaluate(args: argparse.Namespace, experiment: Experiment, index: int, total: int) -> str | None:
+def train_and_evaluate(args: argparse.Namespace, experiment: Experiment, index: int, total: int) -> None:
     run_dir = args.outdir / experiment.family / experiment.run_id
     eval_dir = run_dir / "mean_std"
     summary_path = eval_dir / "summary_mean_std.csv"
     best_path, latest_path = checkpoint_paths(run_dir, experiment.run_id)
-    training_done = run_dir / "TRAINING_DONE"
-
-    def summary_complete():
-        return matches_evaluation(
-            summary_path, args.data_root, best_path, split=args.split, seq_len=args.seq_len, stride=args.stride,
-            model=experiment.run_id, pde_weight=experiment.pde_weight, diff_weight=experiment.diff_weight,
-            load_mode="strict",
-        )
-
     print(
         f"\n[Task {index}/{total}] family={experiment.family} condition={experiment.condition} "
         f"seed={experiment.seed} pde={experiment.pde_weight:g} diff={experiment.diff_weight:g}",
         flush=True,
     )
-    if args.skip_existing and summary_complete():
-        print(f"[SKIP] complete: {summary_path}", flush=True)
-        return None
+    resume = latest_path if args.resume and latest_path.is_file() else None
+    if not args.dry_run:
+        if summary_path.exists():
+            raise FileExistsError(f"Evaluation already exists: {summary_path}")
+        if resume is None and run_dir.exists() and any(run_dir.iterdir()):
+            raise FileExistsError(f"Use a fresh --outdir or --resume: {run_dir}")
+        if experiment.diffusion_checkpoint is not None:
+            require_file(experiment.diffusion_checkpoint)
 
-    if not training_done.is_file():
-        require_cuda(args, f"training {experiment.run_id}")
-        batch_size = args.train_batch_size
-        effective_batch = args.train_batch_size * args.grad_accum_steps
-        resume = latest_path if args.resume and latest_path.is_file() else None
-        attempt = 0
-        while True:
-            attempt += 1
-            grad_accum = max(1, math.ceil(effective_batch / batch_size))
-            print(
-                f"[Train Attempt {attempt}] batch={batch_size} grad_accum={grad_accum} "
-                f"effective_batch={batch_size * grad_accum}",
-                flush=True,
-            )
-            code, tail = run_streamed(
-                train_command(args, experiment, run_dir, batch_size, grad_accum, resume),
-                run_dir / "train_subprocess.log",
-                args.dry_run,
-            )
-            if code == 0 or args.dry_run:
-                if not args.dry_run:
-                    if not best_path.is_file():
-                        return f"{experiment.run_id}: training ended without best checkpoint"
-                    training_done.write_text(
-                        f"completed_at={time.strftime('%Y-%m-%d %H:%M:%S')}\n",
-                        encoding="utf-8",
-                    )
-                break
-            if is_cuda_unavailable(tail):
-                raise CudaUnavailableError(
-                    f"CUDA disappeared during training {experiment.run_id}; "
-                    "the latest checkpoint is preserved for --resume"
-                )
-            if is_oom(code, tail) and batch_size > args.min_train_batch_size:
-                batch_size = max(args.min_train_batch_size, batch_size // 2)
-                resume = latest_path if latest_path.is_file() else None
-                print(f"[OOM] retry training with batch_size={batch_size}", flush=True)
-                continue
-            return f"{experiment.run_id}: training failed code={code}"
-    if args.dry_run:
-        return None
-    if not best_path.is_file():
-        return f"{experiment.run_id}: missing best checkpoint"
+    execute(train_command(args, experiment, run_dir, resume), args.dry_run)
+    if not args.dry_run:
+        require_file(best_path)
+    execute(eval_command(args, experiment, best_path, eval_dir), args.dry_run)
+    if not args.dry_run and not matches_evaluation(
+        summary_path, args.data_root, best_path, split=args.split, seq_len=args.seq_len,
+        stride=args.stride, model=experiment.run_id, algo="mambano", c_activation="identity",
+        pde_weight=experiment.pde_weight, diff_weight=experiment.diff_weight, load_mode="strict",
+    ):
+        raise RuntimeError(f"Evaluation does not match the requested protocol: {summary_path}")
 
-    eval_batch = args.eval_batch_size
-    require_cuda(args, f"evaluation {experiment.run_id}")
-    attempt = 0
-    while True:
-        attempt += 1
-        print(f"[Eval Attempt {attempt}] batch={eval_batch}", flush=True)
-        code, tail = run_streamed(
-            eval_command(args, experiment, best_path, eval_dir, eval_batch),
-            eval_dir / "eval_subprocess.log",
-            args.dry_run,
-        )
-        if code == 0 or args.dry_run:
-            break
-        if is_cuda_unavailable(tail):
-            raise CudaUnavailableError(
-                f"CUDA disappeared during evaluation {experiment.run_id}; "
-                "the trained best checkpoint is preserved"
-            )
-        if is_oom(code, tail) and eval_batch > args.min_eval_batch_size:
-            eval_batch = max(args.min_eval_batch_size, eval_batch // 2)
-            print(f"[OOM] retry evaluation with batch_size={eval_batch}", flush=True)
-            continue
-        return f"{experiment.run_id}: evaluation failed code={code}"
-    if not args.dry_run and not summary_complete():
-        return f"{experiment.run_id}: incomplete evaluation summary"
-    return None
 
 
 def build_experiments(args: argparse.Namespace) -> list[Experiment]:
@@ -466,29 +269,29 @@ def build_experiments(args: argparse.Namespace) -> list[Experiment]:
                         prior_epoch=epoch,
                     )
                 )
+    if len({exp.run_id for exp in experiments}) != len(experiments):
+        raise ValueError("Each sweep condition and seed must have a distinct run ID.")
+    if any(epoch < 1 for epoch in prior_epochs):
+        raise ValueError("Prior checkpoint epochs must be positive.")
     return experiments
 
 
-def train_prior_if_needed(args: argparse.Namespace) -> str | None:
-    if "prior-quality" not in set(args.stages):
-        return None
+def prepare_prior(args: argparse.Namespace) -> dict[int, dict[str, float]]:
+    """Use only requested snapshots, with metrics from their own checkpoint metadata."""
     epochs = parse_int_list(args.prior_epochs)
-    expected = [args.prior_outdir / f"diffusion_prior_epoch_{epoch:03d}.pth" for epoch in epochs]
-    if all(path.is_file() for path in expected):
-        print("[Prior] all requested epoch checkpoints already exist", flush=True)
-        return None
-    latest_path = args.prior_outdir / "latest_diffusion_prior_sensitivity.pth"
-    require_cuda(args, "diffusion-prior training")
-    batch_size = args.prior_batch_size
-    while True:
+    if not args.prior_snapshots:
+        latest_path = args.prior_outdir / "latest_diffusion_prior_sensitivity.pth"
         command = [
-            sys.executable, "-u", "experiments/simulation/train_diffusion_prior_avbp.py",
+            sys.executable, "-u", "-m", "experiments.simulation.train_diffusion_prior",
             "--data-root", str(args.data_root),
             "--outdir", str(args.prior_outdir),
+            "--grid-size", str(args.grid_size),
+            "--training-samples", str(args.training_samples),
+            "--seq_len", str(args.seq_len), "--stride", str(args.stride),
             "--best-filename", "best_diffusion_prior_sensitivity.pth",
             "--latest-filename", latest_path.name,
             "--epochs", str(max(epochs)),
-            "--batch-size", str(batch_size),
+            "--batch-size", str(args.prior_batch_size),
             "--num-workers", str(args.num_workers),
             "--seed", str(args.prior_seed),
             "--save-epochs", ",".join(map(str, epochs)),
@@ -496,39 +299,27 @@ def train_prior_if_needed(args: argparse.Namespace) -> str | None:
         ]
         if args.resume and latest_path.is_file():
             command.extend(["--resume", str(latest_path)])
-        code, tail = run_streamed(command, args.prior_outdir / "prior_training.log", args.dry_run)
-        if code == 0 or args.dry_run:
-            break
-        if is_cuda_unavailable(tail):
-            raise CudaUnavailableError(
-                "CUDA disappeared during diffusion-prior training; "
-                "the latest checkpoint is preserved for --resume"
-            )
-        if is_oom(code, tail) and batch_size > args.min_prior_batch_size:
-            batch_size = max(args.min_prior_batch_size, batch_size // 2)
-            print(f"[OOM] retry diffusion-prior training with batch_size={batch_size}", flush=True)
-            continue
-        return f"diffusion prior training failed code={code}, oom={is_oom(code, tail)}"
-    missing = [str(path) for path in expected if not path.is_file()]
-    return f"missing prior checkpoints: {missing}" if missing and not args.dry_run else None
-
-
-def read_single_row(path: Path) -> dict[str, str] | None:
-    try:
-        with path.open("r", encoding="utf-8", newline="") as stream:
-            return next(csv.DictReader(stream), None)
-    except (OSError, csv.Error):
-        return None
-
-
-def prior_quality_by_epoch(path: Path) -> dict[int, dict[str, str]]:
-    if not path.is_file():
+        execute(command, args.dry_run)
+    if args.dry_run:
         return {}
-    try:
-        with path.open("r", encoding="utf-8", newline="") as stream:
-            return {int(row["epoch"]): row for row in csv.DictReader(stream)}
-    except (OSError, csv.Error, KeyError, TypeError, ValueError):
-        return {}
+
+    import torch
+
+    quality = {}
+    partition = read_partition(args.data_root)
+    for epoch in epochs:
+        path = require_file(args.prior_outdir / f"diffusion_prior_epoch_{epoch:03d}.pth")
+        blob = torch.load(path, map_location="cpu", weights_only=True)
+        check_partition(blob, partition)
+        if (blob.get("epoch"), blob.get("grid_size"), blob.get("seq_len")) != (
+            epoch, args.grid_size, args.seq_len
+        ) or not blob.get("state_dict"):
+            raise ValueError(f"Prior checkpoint does not match the requested epoch or data shape: {path}")
+        quality[epoch] = {key: float(blob[key]) for key in ("val_noise_mse", "val_x0_rmse", "val_x0_ssim")}
+        if not all(math.isfinite(value) for value in quality[epoch].values()):
+            raise ValueError(f"Non-finite prior metrics: {path}")
+    return quality
+
 
 
 def loss_contribution_ratios(run_dir: Path, run_name: str) -> tuple[float | str, float | str]:
@@ -557,20 +348,18 @@ def loss_contribution_ratios(run_dir: Path, run_name: str) -> tuple[float | str,
     return pde_ratio, diff_ratio
 
 
-def summarize(args: argparse.Namespace, experiments: list[Experiment]) -> None:
+def summarize(args: argparse.Namespace, experiments: list[Experiment], prior_quality: dict) -> None:
     if args.dry_run:
         print("[Summary] dry-run: no files written", flush=True)
         return
     run_rows: list[dict[str, str | int | float]] = []
-    prior_quality = prior_quality_by_epoch(args.prior_outdir / "prior_quality_history.csv")
     for experiment in experiments:
         run_dir = args.outdir / experiment.family / experiment.run_id
         summary_path = (
             run_dir / "mean_std" / "summary_mean_std.csv"
         )
-        source = read_single_row(summary_path)
-        if not source:
-            continue
+        with summary_path.open(encoding="utf-8", newline="") as stream:
+            source, = csv.DictReader(stream)
         pde_ratio, diff_ratio = loss_contribution_ratios(run_dir, experiment.run_id)
         quality = prior_quality.get(experiment.prior_epoch or -1, {})
         row: dict[str, str | int | float] = {
@@ -589,15 +378,16 @@ def summarize(args: argparse.Namespace, experiments: list[Experiment]) -> None:
             "checkpoint": source.get("checkpoint", ""),
         }
         for metric in REPORT_METRICS:
-            row[f"{metric}_sample_mean"] = source.get(f"{metric}_mean", "")
-            row[f"{metric}_sample_std"] = source.get(f"{metric}_std", "")
+            row[f"{metric}_sample_mean"] = source[f"{metric}_mean"]
+            row[f"{metric}_sample_std"] = source[f"{metric}_std"]
         run_rows.append(row)
 
     # The 1x/1x configuration is trained once, then reused as the default point
     # on both one-factor sensitivity axes.
     pde_default_rows = [
         row for row in run_rows
-        if row["family"] == "weight_pde" and row["condition"] == "pde_1x"
+        if "diffusion" in args.weight_families
+        and row["family"] == "weight_pde" and row["condition"] == "pde_1x"
     ]
     for source in pde_default_rows:
         alias = dict(source)
@@ -611,7 +401,7 @@ def summarize(args: argparse.Namespace, experiments: list[Experiment]) -> None:
     args.outdir.mkdir(parents=True, exist_ok=True)
     run_path = args.outdir / "sensitivity_run_results.csv"
     if run_rows:
-        with run_path.open("w", encoding="utf-8", newline="") as stream:
+        with run_path.open("x", encoding="utf-8", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(run_rows[0].keys()))
             writer.writeheader()
             writer.writerows(run_rows)
@@ -649,7 +439,7 @@ def summarize(args: argparse.Namespace, experiments: list[Experiment]) -> None:
         aggregate_rows.append(aggregate)
     aggregate_path = args.outdir / "sensitivity_aggregated.csv"
     if aggregate_rows:
-        with aggregate_path.open("w", encoding="utf-8", newline="") as stream:
+        with aggregate_path.open("x", encoding="utf-8", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(aggregate_rows[0].keys()))
             writer.writeheader()
             writer.writerows(aggregate_rows)
@@ -664,19 +454,24 @@ def main() -> None:
         nargs="+",
         choices=["pde", "diffusion"],
         default=["pde", "diffusion"],
-        help="在 weights 阶段选择要运行的权重族；可仅指定 diffusion，避免重跑 PDE。",
+        help="Select one or both loss-weight families.",
     )
-    parser.add_argument("--data-root", type=Path, default=DATA_ROOT)
+    add_data_options(parser)
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--ratio", default="1pct", choices=["0.5pct", "1pct", "2pct", "5pct", "10pct", "15pct", "20pct"])
+    parser.add_argument("--grid-size", type=int, default=128)
     parser.add_argument("--outdir", type=Path, default=OUTDIR)
-    parser.add_argument("--diffusion-checkpoint", type=Path, default=Path("checkpoints/best_diffusion_prior.pth"))
-    parser.add_argument("--prior-outdir", type=Path, default=Path("diffusion_checkpoints/sensitivity_epochs"))
+    parser.add_argument("--diffusion-checkpoint", type=Path, help="Frozen prior for the loss-weight sweep.")
+    prior = parser.add_mutually_exclusive_group()
+    prior.add_argument("--prior-outdir", type=Path, help="Output directory for prior training.")
+    prior.add_argument("--prior-snapshots", type=Path, help="Use verified epoch checkpoints instead of training a prior.")
     parser.add_argument("--multipliers", default="0,0.1,0.5,1,2,10,100")
     parser.add_argument("--prior-epochs", default="5,20,40,80,120")
     parser.add_argument("--prior-eval-timesteps", default="10,50,100,200,300")
     parser.add_argument("--seeds", default="42")
     parser.add_argument("--prior-seed", type=int, default=42)
     parser.add_argument("--epochs", type=int, default=80)
-    parser.add_argument("--training-samples", type=int, default=4048)
+    parser.add_argument("--training-samples", type=int, default=0)
     parser.add_argument("--seq-len", type=int, default=8)
     parser.add_argument("--stride", type=int, default=1)
     parser.add_argument("--embed-dim", type=int, default=32)
@@ -697,48 +492,34 @@ def main() -> None:
     parser.add_argument("--early-stop-patience", type=int, default=25)
     parser.add_argument("--early-stop-start-epoch", type=int, default=35)
     parser.add_argument("--train-batch-size", type=int, default=2)
-    parser.add_argument("--min-train-batch-size", type=int, default=1)
     parser.add_argument("--grad-accum-steps", type=int, default=4)
     parser.add_argument("--prior-batch-size", type=int, default=8)
-    parser.add_argument("--min-prior-batch-size", type=int, default=1)
     parser.add_argument("--eval-batch-size", type=int, default=32)
-    parser.add_argument("--min-eval-batch-size", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--eval-num-workers", type=int, default=0)
     parser.add_argument("--progress-every", type=int, default=64)
     parser.add_argument("--split", choices=["val", "test"], default="test")
     parser.add_argument("--device", default="cuda")
-    parser.add_argument(
-        "--cuda-wait-timeout",
-        type=float,
-        default=0.0,
-        help="CUDA不可用时最长等待秒数；0表示立即保留进度并停止。",
-    )
-    parser.add_argument(
-        "--cuda-poll-interval",
-        type=float,
-        default=30.0,
-        help="等待CUDA恢复时的轮询间隔秒数。",
-    )
-    parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--skip-existing", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--resume", action="store_true", help="Continue interrupted runs from their latest checkpoints.")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    if (
-        args.train_batch_size < args.min_train_batch_size
-        or args.prior_batch_size < args.min_prior_batch_size
-        or args.eval_batch_size < args.min_eval_batch_size
-    ):
-        raise ValueError("initial batch size must be >= minimum batch size")
-    if args.cuda_wait_timeout < 0 or args.cuda_poll_interval <= 0:
-        raise ValueError("cuda wait timeout must be >= 0 and poll interval must be > 0")
-    required = [("data", args.data_root)]
-    if "weights" in set(args.stages):
-        required.append(("diffusion checkpoint", args.diffusion_checkpoint))
-    missing = [f"{label}: {path}" for label, path in required if not path.is_file()]
-    if missing and not args.dry_run:
-        raise FileNotFoundError("missing inputs:\n" + "\n".join(missing))
+    if min(args.train_batch_size, args.prior_batch_size, args.eval_batch_size, args.grad_accum_steps) < 1:
+        parser.error("Batch sizes and gradient accumulation must be positive.")
+    args.data_root = ratio_paths(args, [args.ratio])[args.ratio]
+    args.prior_outdir = args.prior_snapshots or args.prior_outdir or args.outdir / "prior"
+    if args.dry_run and args.diffusion_checkpoint is None:
+        args.diffusion_checkpoint = Path("<diffusion-checkpoint>")
+    experiments = build_experiments(args)
+    if not args.dry_run:
+        require_file(args.data_root)
+        for name in ("sensitivity_run_results.csv", "sensitivity_aggregated.csv"):
+            if (args.outdir / name).exists():
+                raise FileExistsError(f"Choose a fresh --outdir; output exists: {args.outdir / name}")
+        if any(exp.diff_weight and exp.family != "prior_quality" for exp in experiments):
+            if args.diffusion_checkpoint is None:
+                parser.error("--diffusion-checkpoint is required for the selected loss weights.")
+            require_file(args.diffusion_checkpoint)
 
     print(
         f"[Design] pde_base={DEFAULT_PDE_WEIGHT:g} diff_base={DEFAULT_DIFF_WEIGHT:g} "
@@ -747,56 +528,33 @@ def main() -> None:
         f"seeds={parse_int_list(args.seeds)}",
         flush=True,
     )
-    failure_path = args.outdir / "sensitivity_failures.txt"
-    interrupted_path = args.outdir / "CUDA_INTERRUPTED.txt"
-    if not args.dry_run:
-        failure_path.unlink(missing_ok=True)
-        interrupted_path.unlink(missing_ok=True)
-    failures: list[str] = []
-    experiments = build_experiments(args)
-    started = time.time()
-    try:
-        require_cuda(args, "sensitivity-run startup")
-        prior_failure = train_prior_if_needed(args)
-        if prior_failure:
-            failures.append(prior_failure)
-            print(f"[Prior Failure] {prior_failure}", flush=True)
-            experiments = [experiment for experiment in experiments if experiment.family != "prior_quality"]
+    started = time.monotonic()
+    failures, completed = [], []
+    prior_quality = {}
+    if "prior-quality" in args.stages:
+        try:
+            prior_quality = prepare_prior(args)
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            failures.append(f"prior: {exc}")
+            print(f"[Failed] {failures[-1]}", file=sys.stderr)
+            experiments = [exp for exp in experiments if exp.family != "prior_quality"]
 
-        for index, experiment in enumerate(experiments, 1):
-            task_started = time.time()
-            failure = train_and_evaluate(args, experiment, index, len(experiments))
-            elapsed = time.time() - started
-            mean_task = elapsed / index
-            eta = mean_task * (len(experiments) - index)
-            print(
-                f"[Progress] completed={index}/{len(experiments)} task={duration(time.time() - task_started)} "
-                f"elapsed={duration(elapsed)} eta={duration(eta)}",
-                flush=True,
-            )
-            if failure:
-                failures.append(failure)
-                print(f"[CONTINUE] {failure}", flush=True)
-    except CudaUnavailableError as exc:
-        message = (
-            f"interrupted_at={time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"reason={exc}\n"
-            "action=restore GPU access and rerun the same command; completed summaries and latest checkpoints will be reused\n"
-        )
-        interrupted_path.parent.mkdir(parents=True, exist_ok=True)
-        interrupted_path.write_text(message, encoding="utf-8")
-        print(f"[CUDA Interrupted] {exc}", flush=True)
-        print("[Resume] GPU恢复后重跑同一命令；已完成结果和latest checkpoint会自动复用。", flush=True)
-        print(f"[State] {interrupted_path}", flush=True)
-        raise SystemExit(75)
+    for index, experiment in enumerate(experiments, 1):
+        try:
+            train_and_evaluate(args, experiment, index, len(experiments))
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+            failures.append(f"{experiment.run_id}: {exc}")
+            print(f"[Failed] {failures[-1]}", file=sys.stderr)
+        else:
+            completed.append(experiment)
+        elapsed = time.monotonic() - started
+        eta = (elapsed / index) * (len(experiments) - index)
+        print(f"[Progress] attempted={index}/{len(experiments)} elapsed={duration(elapsed)} eta={duration(eta)}")
 
-    summarize(args, experiments)
+    if completed:
+        summarize(args, completed, prior_quality)
     if failures:
-        failure_path.parent.mkdir(parents=True, exist_ok=True)
-        failure_path.write_text("\n".join(failures) + "\n", encoding="utf-8")
-        print(f"[CompletedWithFailures] {len(failures)} failures: {failure_path}", flush=True)
-        raise SystemExit(1)
-    print(f"[Done] all sensitivity experiments completed in {duration(time.time() - started)}", flush=True)
+        raise SystemExit("Sensitivity failures:\n" + "\n".join(failures))
 
 
 if __name__ == "__main__":

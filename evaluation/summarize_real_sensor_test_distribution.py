@@ -1,4 +1,4 @@
-"""仅从缓存预测统计测试窗口/测试实验间的mean±std，不训练或运行模型。"""
+"""Summarize variation across windows and releases from explicitly saved predictions."""
 import argparse
 import csv
 import hashlib
@@ -8,13 +8,15 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
+from datasets.real_responses import fresh_output
+
 import torch
 
 
 def score(pred, true, mask):
     a, b = pred[mask > .5].double(), true[mask > .5].double()
     if not a.numel() or not torch.isfinite(a).all() or not torch.isfinite(b).all():
-        raise ValueError('留出点预测/真值为空或含非有限数值。')
+        raise ValueError('Empty or nonfinite held-out predictions or targets')
     diff = a-b
     ac, bc = a-a.mean(), b-b.mean()
     denominator = float(ac.norm()*bc.norm())
@@ -39,14 +41,14 @@ def summarize(records, metadata, unit):
 def distribution(cached, metadata):
     pred, true, mask = (cached[k] for k in ('pred', 'true', 'mask'))
     if pred.ndim != 3 or pred.shape != true.shape or pred.shape != mask.shape:
-        raise ValueError('要求相同的[窗口,时间,传感器]形状。')
+        raise ValueError('Expected matching [windows, time, sensors] shapes')
     index = cached['index']
     if len(index) != pred.shape[0] or len({tuple(k) for k in index}) != len(index):
-        raise ValueError('窗口索引数量不符或重复。')
+        raise ValueError('Window indices are duplicated or incomplete')
     expected_mask = torch.zeros_like(mask)
     expected_mask[..., cached['hidden']] = 1
     if not torch.equal(mask, expected_mask):
-        raise ValueError('预测缓存mask与隐藏传感器索引不一致。')
+        raise ValueError('Mask does not match held-out sensors')
     windows, groups = [], defaultdict(list)
     for i, (experiment, start) in enumerate(index):
         windows.append(dict(metadata, window_index=i, experiment=experiment, window_start=start,
@@ -69,7 +71,7 @@ def write_table(path, rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--run-root', type=Path, required=True, help='包含12项训练子目录的runs目录')
+    parser.add_argument('--run-root', type=Path, required=True, help='Run matrix with explicitly saved predictions')
     parser.add_argument('--outdir', type=Path)
     parser.add_argument('--models', default='lift,lmo,recfno,resnet')
     parser.add_argument('--observed-counts', default='8,5,3')
@@ -80,7 +82,7 @@ def main():
     models = args.models.split(',')
     observed = [int(n) for n in args.observed_counts.split(',')]
     if len(set(models)) != len(models) or len(set(observed)) != len(observed):
-        raise ValueError('模型或设置不能重复。')
+        raise ValueError('Duplicate model or setting')
     all_windows, all_experiments, window_summary, experiment_summary, audit = [], [], [], [], []
     reference = {}
     for obs in observed:
@@ -90,28 +92,33 @@ def main():
             with (run/'summary.csv').open(encoding='utf-8-sig', newline='') as stream:
                 summaries = list(csv.DictReader(stream))
             if len(summaries)!=1:
-                raise ValueError(f'预期单行summary：{run}')
+                raise ValueError(f'Expected one summary row: {run}')
             summary = summaries[0]
             for key, value in dict(model=model, observed_count=obs, seed=args.seed, mask_seed=args.mask_seed).items():
                 if str(summary[key]) != str(value):
-                    raise ValueError(f'目录与summary不符：{run} {key}')
+                    raise ValueError(f'Run key mismatch: {run} {key}')
             cached = torch.load(path, map_location='cpu', weights_only=False)
             for key in ('signature','input_sha256'):
                 if not summary.get(key) or cached[key] != summary[key]:
-                    raise ValueError(f'缓存与summary身份不符：{run} {key}')
-            if cached['pred'].shape[0]!=int(summary['test_windows']) or len(cached['hidden'])!=9-obs:
-                raise ValueError(f'窗口或留出数量不符：{run}')
-            identity = (cached['input_sha256'], cached['index'], cached['hidden'], cached['sensors'])
+                    raise ValueError(f'Prediction identity mismatch: {run} {key}')
+            n_sensors = len(cached["sensors"])
+            if (cached["pred"].shape[0] != int(summary["test_windows"])
+                    or cached["pred"].shape[-1] != n_sensors
+                    or len(cached["hidden"]) != n_sensors - obs
+                    or len(cached["hidden"]) != int(summary["reconstructed_count"])):
+                raise ValueError(f"Window or held-out count mismatch: {run}")
+            identity = (cached['input_sha256'], summary["layout_sha256"], cached['index'],
+                        cached['hidden'], cached['sensors'])
             if obs in reference and identity != reference[obs]:
-                raise ValueError(f'模型测试集合不一致：{run}')
+                raise ValueError(f'Test partition mismatch: {run}')
             reference[obs] = identity
-            metadata = dict(model=model, observed_sensors=obs, heldout_sensors=9-obs,
+            metadata = dict(model=model, observed_sensors=obs, heldout_sensors=n_sensors-obs,
                             seed=args.seed, mask_seed=args.mask_seed)
             global_metrics = score(cached['pred'], cached['true'], cached['mask'])
             for metric in ('mae','rmse','pearson'):
                 value = global_metrics[metric]
                 if not math.isfinite(value) or not math.isclose(value,float(summary[f'test_{metric}']),abs_tol=1e-5,rel_tol=1e-5):
-                    raise ValueError(f'缓存全局{metric}与原summary不同：{run}')
+                    raise ValueError(f'Prediction metric mismatch for {metric}: {run}')
             w, e, ws, es = distribution(cached, metadata)
             all_windows.extend(w); all_experiments.extend(e)
             window_summary.append(ws); experiment_summary.append(es)
@@ -121,7 +128,7 @@ def main():
                 **{f'original_global_{k}':v for k,v in global_metrics.items()}))
             print(f'[OK] {model} obs{obs}: {len(w)} windows, {len(e)} experiments; window RMSE={ws["rmse_mean_std"]}', flush=True)
     out = args.outdir or args.run_root/'test_distribution'
-    out.mkdir(parents=True, exist_ok=True)
+    fresh_output(out)
     for filename, rows in [('window_metrics.csv',all_windows),('experiment_metrics.csv',all_experiments),
         ('test_window_mean_std.csv',window_summary),('test_experiment_mean_std.csv',experiment_summary),('source_audit.csv',audit)]:
         write_table(out/filename, rows)

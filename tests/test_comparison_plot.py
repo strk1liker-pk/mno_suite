@@ -3,10 +3,78 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 import torch
 
-from visualization import viz_final_comparison_1pct as viz
+from visualization import viz_comparison as viz
 from visualization import viz_real_sensor_holdout as real
+
+
+def test_comparison_uses_only_requested_files_and_checks_partition(tmp_path, monkeypatch):
+    from datasets.gas import GasDataset
+    from examples.synthetic_demo import write_examples
+    from train import build_model
+
+    monkeypatch.setenv("LIFT_SPLIT_POLICY", "temporal")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    data = tmp_path / "my data.hdf5"
+    write_examples(data, 32)
+    dataset = GasDataset(which="test", s=32, data_root=data, return_sequence=True, seq_len=8)
+    partition = dataset.data_partition
+    dataset.reader.close()
+    arch = {"embed_dim": 8, "depth": 2, "obs_val_in_dim": 3}
+    model = build_model("resnet", 4, 1, 32, arch, torch.device("cpu"))
+    checkpoint = tmp_path / "my model.pt"
+    blob = dict(algo="resnet", grid_size=32, arch=arch, state_dict=model.state_dict(),
+                data_partition=partition, protocol={"c_activation": "identity"})
+    torch.save(blob, checkpoint)
+    output = tmp_path / "plots"
+    argv = ["comparison", "--data-root", str(data), "--outdir", str(output), "--grid-size", "32",
+            "--output-scale", "1", "--all-in-one-panel-size", "48", "--resnet-ckpt", str(checkpoint)]
+    monkeypatch.setattr("sys.argv", argv)
+    viz.main()
+    images = list(output.rglob("*.png"))
+    assert len(images) == 1
+    before = images[0].read_bytes()
+    with pytest.raises(FileExistsError):
+        viz.main()
+    assert images[0].read_bytes() == before
+    monkeypatch.setattr("sys.argv", argv[:-1] + [str(tmp_path / "missing.pt")])
+    with pytest.raises(FileNotFoundError, match="missing.pt"):
+        viz.main()
+    monkeypatch.setattr("sys.argv", argv + ["--c-activation", "sigmoid"])
+    with pytest.raises(ValueError, match="c_activation"):
+        viz.main()
+    monkeypatch.setattr("sys.argv", argv)
+    torch.save(dict(blob, data_partition={}), checkpoint)
+    with pytest.raises(ValueError, match="partition"):
+        viz.main()
+
+
+def test_explicit_record_and_opt_in_frame_summary(tmp_path, monkeypatch):
+    from examples.synthetic_demo import write_examples
+    from visualization import viz_reference_sequence as evolution
+    from visualization import viz_sparse_ratio_datasets as layouts
+
+    data = tmp_path / "user-field.h5"
+    write_examples(data, 32)
+    with pytest.raises(KeyError, match="543"):
+        layouts.load_sample(data, 543)
+    output = tmp_path / "figures"
+    args = ["evolution", "--data-root", str(data), "--sample-id", "2", "--frame-indices", "0,7",
+            "--outdir", str(output), "--dpi", "40", "--output-format", "png"]
+    monkeypatch.setattr("sys.argv", args)
+    evolution.main()
+    assert (output / "ground_truth_evolution.png").exists()
+    assert not list(output.glob("*.csv"))
+    monkeypatch.setattr("sys.argv", args + ["--audit-csv", "--filename", "selected"])
+    evolution.main()
+    with (output / "selected_frames.csv").open(encoding="utf-8") as stream:
+        assert [int(row["frame_index"]) for row in csv.DictReader(stream)] == [0, 7]
+    monkeypatch.setattr("sys.argv", ["layouts", "--data-root", str(data), "--ratios", "1pct", "2pct"])
+    with pytest.raises(SystemExit) as exc:
+        layouts.main()
+    assert exc.value.code == 2
 
 
 def test_comparison_renders_unmodified_predictions_and_absolute_errors(tmp_path):

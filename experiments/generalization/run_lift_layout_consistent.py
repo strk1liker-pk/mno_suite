@@ -8,9 +8,12 @@ import math
 from pathlib import Path
 from statistics import mean, stdev
 
+from datasets.gas import validate_record
+from datasets.preparation._fields import ordered_keys
+from datasets.preparation.generate_layouts import build_layout_file
 from experiments.generalization.run_lift_generalization import (
-    DEFAULT_CHECKPOINT, DEFAULT_SOURCE_DATA, EvalTask, METRICS,
-    metric_float, parse_csv_ints, read_summary, run_task,
+    DEFAULT_SOURCE_DATA, EvalTask, METRICS, add_evaluation_options,
+    metric_float, read_summary, run_task, window_ids,
 )
 
 
@@ -50,7 +53,7 @@ def aggregate_trials(rows: list[dict], seeds: list[int]) -> tuple[list[dict], di
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
-    with path.open("w", encoding="utf-8-sig", newline="") as stream:
+    with path.open("x", encoding="utf-8-sig", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
@@ -58,50 +61,40 @@ def write_csv(path: Path, rows: list[dict]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source-data", type=Path, default=DEFAULT_SOURCE_DATA)
-    parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
-    parser.add_argument("--outdir", type=Path, default=Path("runs_avbp/lift_layout_consistent"))
-    parser.add_argument("--layout-seeds", type=parse_csv_ints, default=parse_csv_ints("101,202,303,404,505"))
-    parser.add_argument("--training-samples", type=int, default=4048)
-    parser.add_argument("--seq-len", type=int, default=8)
-    parser.add_argument("--stride", type=int, default=1)
-    parser.add_argument("--eval-batch-size", type=int, default=16)
-    parser.add_argument("--min-eval-batch-size", type=int, default=1)
-    parser.add_argument("--num-workers", type=int, default=0)
-    parser.add_argument("--progress-every", type=int, default=64)
-    parser.add_argument("--device", default="cuda")
+    add_evaluation_options(parser)
+    parser.add_argument("--data-root", "--source-data", dest="source_data", type=Path, default=DEFAULT_SOURCE_DATA)
+    parser.add_argument("--outdir", type=Path, default=Path("runs/layout_trials"))
     args = parser.parse_args()
     args.split = "test"
-    # Always recompute evaluations, so old summaries cannot enter a new protocol.
-    args.skip_existing = False
     if len(args.layout_seeds) < 2 or len(set(args.layout_seeds)) != len(args.layout_seeds):
         raise ValueError("At least two distinct layout seeds are required for sample SD.")
-    if not 0 < args.min_eval_batch_size <= args.eval_batch_size:
-        raise ValueError("Invalid evaluation batch sizes.")
-    if not args.source_data.is_file() or not args.checkpoint.is_file():
-        raise FileNotFoundError("Source H5 or checkpoint is missing.")
+    if min(args.stride, args.seq_len, args.eval_batch_size) <= 0:
+        parser.error("Stride, sequence length and batch size must be positive.")
+    for path in (args.source_data, args.checkpoint):
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing input file: {path}")
 
     import h5py
     import torch
-    from datasets.preparation.generate_avbp_layout_generalization import build_layout_file, sample_keys
 
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable; restore GPU access before evaluation.")
     with h5py.File(args.source_data, "r") as source:
-        keys = sample_keys(source)
-        if not keys:
-            raise ValueError("No source samples.")
+        keys = ordered_keys(source)
         first = source[keys[0]]
-        if first["full_concentration"].shape[-2:] != (128, 128) or first["sparse_coords"].shape != (164, 2):
-            raise ValueError("Expected 128x128 source with 164 observations.")
+        _, grid = validate_record(first, None)
+        count = first["sparse_coords"].shape[0]
+        if count > 2 * grid:
+            raise ValueError("Two horizontal lines cannot hold the requested sensor count.")
 
-    args.outdir.mkdir(parents=True, exist_ok=True)
+    args.outdir.mkdir(parents=True, exist_ok=False)
     protocol = {
         "source": str(args.source_data.resolve()), "checkpoint": str(args.checkpoint.resolve()),
         "families": list(FAMILIES), "seeds": args.layout_seeds,
         "split": args.split, "training_samples": args.training_samples,
         "seq_len": args.seq_len, "stride": args.stride,
-        "sensors": 164, "grid": [128, 128], "noise_rel": 0, "noise_abs": 0,
+        "sensors": count, "grid": [grid, grid], "noise_rel": 0, "noise_abs": 0,
+        "ratio": args.source_ratio, "eval_batch_size": args.eval_batch_size,
         "linear_axis": "horizontal", "linear_lines": 2,
         "std_basis": "sample_SD_across_layout_test_means_ddof1",
         "csv_error_units": "unscaled", "plot_json_error_units": "1e-3",
@@ -113,17 +106,17 @@ def main() -> None:
         for seed in args.layout_seeds:
             name = f"layout_{family}_seed{seed}"
             path = args.outdir / "layout_datasets" / f"{name}.h5"
-            build_layout_file(args.source_data, path, family, seed, "horizontal", 2, 0.0, 0.0, False)
+            build_layout_file(args.source_data, path, family, seed, "horizontal", 2, 0.0, 0.0)
             with h5py.File(path, "r") as target:
-                if sample_keys(target) != keys:
+                if ordered_keys(target) != keys:
                     raise ValueError(f"Mismatched source samples: {name}")
-            task = EvalTask(name, "sensor_layout", family, path, 128, layout_seed=seed)
+            task = EvalTask(name, "sensor_layout", family, path, grid, args.source_ratio, layout_seed=seed)
             run_task(args, task)
             run_dir = args.outdir / "runs" / name
             summary = read_summary(run_dir / "summary_mean_std.csv")
-            with (run_dir / "per_sample_metrics.csv").open(encoding="utf-8", newline="") as stream:
-                samples = list(csv.DictReader(stream))
-            indices = [int(sample["sample_index"]) for sample in samples]
+            indices = window_ids(run_dir)
+            if not indices or len(set(indices)) != len(indices):
+                raise ValueError(f"Empty or duplicate test windows: {name}")
             if reference_indices is None:
                 reference_indices = indices
             if indices != reference_indices or len(indices) != int(summary["samples"]):

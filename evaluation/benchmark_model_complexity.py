@@ -21,9 +21,6 @@ from datasets.splits import check_partition
 from train import build_loaders, build_model, prepare_temporal_inputs
 
 
-DEFAULT_DATA = "data/avbp_structured_dataset_128_sparse_1pct.h5"
-DEFAULT_CHECKPOINTS = "checkpoints"
-DEFAULT_EXTENDED = "runs/extended_baselines_v2"
 DEFAULT_DMPIGCN_REPO = "third_party/GasLeakagePIGCN_repo"
 DEFAULT_DMPIGCN_CONFIG = f"{DEFAULT_DMPIGCN_REPO}/config_train.yaml"
 
@@ -37,32 +34,40 @@ class ModelSpec:
 
 
 def standard_specs(args: argparse.Namespace) -> list[ModelSpec]:
-    ckpt = Path(args.checkpoints_root)
-    ext = Path(args.extended_root) / "trainable" / "1pct"
-    return [
-        ModelSpec("LIFT", "mambano", str(ckpt / "best_mambano_smooth_modified_1pct.pth"),
+    specs = [
+        ModelSpec("LIFT", "mambano", "",
                   {"embed_dim": 32, "depth": 8, "mambano_backbone": "modified"}),
-        ModelSpec("LMO", "lmo", str(ckpt / "best_lmo_1pct.pth"),
+        ModelSpec("LMO", "lmo", "",
                   {"embed_dim": 32, "depth": 8}),
-        ModelSpec("PINN", "pinn", str(ckpt / "best_pinn_1pct.pth"),
+        ModelSpec("PINN", "pinn", "",
                   {"embed_dim": 32, "depth": 8}),
-        ModelSpec("RecFNO", "recfno", str(ckpt / "best_recfno_1pct.pth"),
+        ModelSpec("RecFNO", "recfno", "",
                   {"embed_dim": 32, "depth": 8}),
-        ModelSpec("LSTM", "lstm", str(ckpt / "best_lstm_1pct.pth"),
+        ModelSpec("LSTM", "lstm", "",
                   {"embed_dim": 32, "depth": 8}),
-        ModelSpec("PFs", "pfs", str(ext / "pfs/checkpoints/best_pfs_1pct.pth"),
+        ModelSpec("PFs", "pfs", "",
                   {"embed_dim": 64, "depth": 8}),
-        ModelSpec("FNO", "fno", str(ext / "fno/checkpoints/best_fno_1pct.pth"),
+        ModelSpec("FNO", "fno", "",
                   {"embed_dim": 64, "width": 64, "depth": 6, "modes1": 16, "modes2": 16}),
-        ModelSpec("CNO", "cno", str(ext / "cno/checkpoints/best_cno_1pct.pth"),
+        ModelSpec("CNO", "cno", "",
                   {"embed_dim": 32, "depth": 3}),
-        ModelSpec("DeepONet", "deeponet", str(ext / "deeponet/checkpoints/best_deeponet_1pct.pth"),
+        ModelSpec("DeepONet", "deeponet", "",
                   {"embed_dim": 128, "depth": 8}),
-        ModelSpec("ResNet", "resnet", str(ext / "resnet/checkpoints/best_resnet_1pct.pth"),
+        ModelSpec("ResNet", "resnet", "",
                   {"embed_dim": 64, "depth": 10}),
-        ModelSpec("U-Net", "unet", str(ext / "unet/checkpoints/best_unet_1pct.pth"),
+        ModelSpec("U-Net", "unet", "",
                   {"embed_dim": 48, "depth": 8}),
     ]
+    names = {s.name.lower(): s for s in specs}
+    selected = {}
+    for entry in args.checkpoint:
+        name, sep, path = entry.partition("=")
+        key = name.lower()
+        if not sep or not path or key not in names or key in selected:
+            raise ValueError(f"Use distinct MODEL=PATH entries for {', '.join(names)}")
+        spec = names[key]
+        selected[key] = ModelSpec(spec.name, spec.algo, path, spec.fallback_arch)
+    return list(selected.values())
 
 
 def clean_state_dict(value: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -84,6 +89,12 @@ def load_checkpoint(path: Path) -> tuple[dict[str, torch.Tensor], dict[str, Any]
 def load_model(spec: ModelSpec, device: torch.device, grid_size: int, max_sensors: int, partition) -> nn.Module:
     state, metadata = load_checkpoint(Path(spec.checkpoint))
     check_partition(metadata, partition)
+    aliases = {"lstm": "convlstm", "mno": "mambano"}
+    saved = metadata.get("algo", spec.algo)
+    if aliases.get(saved, saved) != aliases.get(spec.algo, spec.algo):
+        raise ValueError(f"Expected {spec.algo}, found checkpoint for {saved}")
+    if metadata.get("grid_size", grid_size) != grid_size:
+        raise ValueError("Benchmark grid and checkpoint grid differ")
     arch = dict(spec.fallback_arch)
     if isinstance(metadata.get("arch"), dict):
         arch.update(metadata["arch"])
@@ -310,14 +321,11 @@ def benchmark_standard(
     batch = next(iter(test))
     inputs = prepare_inputs(batch, device)
     max_sensors = int(inputs[3].shape[-1])
-    requested = {value.strip().lower() for value in args.models.split(",") if value.strip()}
     results: list[dict[str, Any]] = []
     lift_rows: list[dict[str, Any]] = []
     failures: list[str] = []
 
     for spec in standard_specs(args):
-        if requested and spec.name.lower() not in requested:
-            continue
         print(f"\n[Model] {spec.name} | checkpoint={spec.checkpoint}", flush=True)
         model = forward = None
         try:
@@ -379,7 +387,7 @@ def benchmark_standard(
 
 def benchmark_dmpigcn(args: argparse.Namespace, device: torch.device) -> dict[str, Any]:
     # Import through the already-tested isolation helpers used by final visualization.
-    from visualization.viz_final_comparison_1pct import (
+    from visualization.viz_comparison import (
         align_pigcn_config_from_checkpoint,
         extract_dmpigcn_state_dict,
         isolated_dmpigcn_import,
@@ -390,7 +398,7 @@ def benchmark_dmpigcn(args: argparse.Namespace, device: torch.device) -> dict[st
     repo = Path(args.dmpigcn_repo).resolve()
     config = Path(args.dmpigcn_config).resolve()
     checkpoint = Path(args.dmpigcn_checkpoint).resolve()
-    data = str(Path(args.dmpigcn_data_root).resolve())
+    data = str(Path(args.data_root).resolve())
     with isolated_dmpigcn_import(repo):
         from main import Main
 
@@ -433,26 +441,25 @@ def benchmark_dmpigcn(args: argparse.Namespace, device: torch.device) -> dict[st
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Benchmark trainable model complexity under the paper's 1% setting.")
-    parser.add_argument("--data-root", default=DEFAULT_DATA)
-    parser.add_argument("--checkpoints-root", default=DEFAULT_CHECKPOINTS)
-    parser.add_argument("--extended-root", default=DEFAULT_EXTENDED)
-    parser.add_argument("--outdir", default="runs_avbp/model_complexity")
-    parser.add_argument("--models", default="", help="Comma-separated subset; empty means all standard models.")
+    parser = argparse.ArgumentParser(description="Benchmark complete reconstruction windows.")
+    parser.add_argument("--data-root", required=True)
+    parser.add_argument("--checkpoint", action="append", default=[], metavar="MODEL=PATH")
+    parser.add_argument("--outdir", default="runs/benchmark")
     parser.add_argument("--grid-size", type=int, default=128)
     parser.add_argument("--seq-len", type=int, default=8)
-    parser.add_argument("--training-samples", type=int, default=4048)
+    parser.add_argument("--training-samples", type=int, default=0)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--warmup", type=int, default=50)
     parser.add_argument("--repeats", type=int, default=500)
     parser.add_argument("--device", default="cuda")
-    parser.add_argument("--include-dmpigcn", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--dmpigcn-repo", default=DEFAULT_DMPIGCN_REPO)
     parser.add_argument("--dmpigcn-config", default=DEFAULT_DMPIGCN_CONFIG)
-    parser.add_argument("--dmpigcn-checkpoint", default=f"{DEFAULT_CHECKPOINTS}/best_dmpigcn_1pct.pth")
-    parser.add_argument("--dmpigcn-data-root", default="data/avbp_structured_dataset_128_sparse_1pct.h5")
+    parser.add_argument("--dmpigcn-checkpoint")
     parser.add_argument("--dmpigcn-split", choices=("train", "valid", "test"), default="test")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not args.checkpoint and not args.dmpigcn_checkpoint:
+        parser.error("Specify --checkpoint MODEL=PATH or --dmpigcn-checkpoint PATH")
+    return args
 
 
 def main() -> None:
@@ -464,6 +471,8 @@ def main() -> None:
         raise RuntimeError("CUDA is unavailable; latency and memory must be measured on the target GPU.")
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
+    if any(outdir.iterdir()):
+        raise FileExistsError(f"Choose an empty benchmark directory: {outdir}")
     print(
         f"[Config] device={device} precision=FP32 batch=1 T={args.seq_len} grid={args.grid_size} "
         f"warmup={args.warmup} repeats={args.repeats}", flush=True,
@@ -471,8 +480,8 @@ def main() -> None:
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
-    rows, lift_rows, failures = benchmark_standard(args, device)
-    if args.include_dmpigcn:
+    rows, lift_rows, failures = benchmark_standard(args, device) if args.checkpoint else ([], [], [])
+    if args.dmpigcn_checkpoint:
         print("\n[Model] DM-PIGCN (one complete h7 graph window -> one target field)", flush=True)
         try:
             rows.append(benchmark_dmpigcn(args, device))
@@ -511,9 +520,9 @@ def main() -> None:
     (outdir / "benchmark_environment.json").write_text(
         json.dumps(environment, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    if failures:
+        raise SystemExit(f"{len(failures)} benchmark(s) failed; see {outdir / 'benchmark_failures.txt'}")
     print(f"[Done] {outdir / 'complexity_raw.csv'}", flush=True)
-    print(f"[Done] {outdir / 'lift_module_breakdown.csv'}", flush=True)
-    print(f"[Done] {outdir / 'complexity_table.md'}", flush=True)
 
 
 if __name__ == "__main__":

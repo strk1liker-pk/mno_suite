@@ -121,7 +121,7 @@ def test_condition_split_uses_run_and_inlet_pair(tmp_path):
 
 @pytest.mark.parametrize("start,reason", [(9, "Missing source frames"), (7, "conflicting data")])
 def test_source_timeline_integrity(tmp_path, monkeypatch, start, reason):
-    from datasets.preparation import expand_avbp_windows_smooth as preparation
+    from datasets.preparation import build_sparse_windows as preparation
 
     path = tmp_path / "source.h5"
     with h5py.File(path, "w") as data:

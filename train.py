@@ -1,4 +1,9 @@
-import os, sys, time, argparse, random, math
+import argparse
+import json
+import math
+import random
+import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -25,9 +30,6 @@ def format_duration(seconds):
     return f"{secs:d}s"
 
 
-# -------------------------------------------------
-# 复现性
-# -------------------------------------------------
 def seed_all(seed: int = 42):
     random.seed(seed)
     np.random.seed(seed)
@@ -36,9 +38,6 @@ def seed_all(seed: int = 42):
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-# -------------------------------------------------
-# 指标
-# -------------------------------------------------
 def rel_l1_percent(
     y_pred: torch.Tensor,
     y_true: torch.Tensor,
@@ -138,9 +137,6 @@ def sparse_observation_l1(pred_c: torch.Tensor, obs_pos_norm: torch.Tensor,
         return torch.zeros((), device=pred_c.device, dtype=pred_c.dtype)
     return torch.stack(losses).mean()
 
-# -------------------------------------------------
-# 物理约束损失 (Physics-Informed PDE Loss)
-# -------------------------------------------------
 class PhysicsLoss(nn.Module):
     """Advection-diffusion residual with fixed diffusivity."""
     def __init__(self, dx: float = 0.5, dy: float = 0.5, dt: float = 0.5, D: float = 0.5):
@@ -221,12 +217,10 @@ class PhysicsLoss(nn.Module):
 
         return loss_pde
 
-# 兼容不同模型输出（单/双头，支持时序5D与静态4D）
 def split_heads_from_output(out):
     pred_c, pred_src = None, None
     src_is_logit = False
 
-    # 步骤 1：从字典中精准提取 Tensor
     if isinstance(out, dict):
         pred_c = out.get("pred_c", None)
 
@@ -239,21 +233,18 @@ def split_heads_from_output(out):
 
         return pred_c, pred_src, out, src_is_logit
 
-    # 步骤 2：如果模型没有返回字典，而是直接返回了一坨张量
     elif torch.is_tensor(out):
         t = out
 
-        # 处理 5D 时空张量 (Batch, Time, Channel, H, W)
         if t.dim() == 5:
-            pred_c = t[:, :, :1]            # 切下 Channel 0 作为浓度场
+            pred_c = t[:, :, :1]
             if t.size(2) >= 2:
-                pred_src = t[:, :, 1:2]     # 切下 Channel 1 作为源项
+                pred_src = t[:, :, 1:2]
 
-        # 处理 4D 静态张量 (Batch, Channel, H, W)
         elif t.dim() == 4:
-            pred_c = t[:, :1]               # 切下 Channel 0
+            pred_c = t[:, :1]
             if t.size(1) >= 2:
-                pred_src = t[:, 1:2]        # 切下 Channel 1
+                pred_src = t[:, 1:2]
 
         else:
             pred_c = t
@@ -265,19 +256,16 @@ def split_heads_from_output(out):
 
 def pick_targets_from_y(y: torch.Tensor, want_src: bool):
     """
-    智能提取目标值：兼容旧的 3D/4D 静态张量，以及新的 5D 时空序列张量
+    Extract the concentration channel from static or temporal targets.
     """
-    #处理 5D 时空序列 (B, T, C, H, W)
     if y.dim() == 5:
-        y_c = y[:, :, :1]  # 提取浓度通道
+        y_c = y[:, :, :1]
         y_src = y[:, :, 1:2] if want_src and y.size(2) >= 2 else None
 
-    # 处理旧的 4D 静态张量 (B, C, H, W)
     elif y.dim() == 4 and y.size(1) >= 2:
         y_c = y[:, :1]
         y_src = y[:, 1:2] if want_src else None
 
-    # 处理旧的 3D 或单通道 4D 静态张量
     else:
         y_c = y if y.dim() == 4 else y.unsqueeze(1)
         y_src = None
@@ -360,9 +348,6 @@ def source_metrics(pred, is_logit, source_mask, sigma):
     return loss[valid].tolist(), distances.tolist()
 
 
-# -------------------------------------------------
-# 模型构建（兼容原 registry；可选 lmo_lno/lmo_modular）
-# -------------------------------------------------
 def build_model(algo: str, in_ch: int, out_ch: int, grid_size: int, arch: dict, device):
     algo_l = algo.lower()
     if algo_l in ("lmo_lno", "lmo_with_lno", "lmo_modular"):
@@ -374,7 +359,6 @@ def build_model(algo: str, in_ch: int, out_ch: int, grid_size: int, arch: dict, 
         obs_dim   = arch.get("obs_val_in_dim", 3)
         use_lno   = (algo_l != "lmo_modular")
 
-        # 使用我们的时空模型
         model = Temporal_LMO_Modular(
             in_ch=in_ch, out_ch=max(2, out_ch), grid_size=grid_size,
             embed_dim=embed_dim, depth=depth, conv_integration_name=conv_name,
@@ -383,9 +367,6 @@ def build_model(algo: str, in_ch: int, out_ch: int, grid_size: int, arch: dict, 
         return model
     return build_model_orig(algo, in_ch, out_ch, grid_size, arch, device)
 
-# -------------------------------------------------
-# AMP 辅助
-# -------------------------------------------------
 class AmpHelper:
     def __init__(self, enabled: bool = True):
         self.enabled = enabled and torch.cuda.is_available()
@@ -431,11 +412,8 @@ class AmpHelper:
         self.backward_only(loss)
         self.step(optimizer, parameters=parameters, max_grad_norm=max_grad_norm)
 
-# -------------------------------------------------
-# 统一前向（支持时序数据 + 物理参数提取）
-# -------------------------------------------------
 def prepare_temporal_inputs(batch, device, need_obs_dim: int = 3):
-    """复用原输入组装，供训练及观测就绪后的软件链路计时。"""
+    """Assemble gridded and node inputs for a batch of observation sequences."""
     if len(batch) != 7:
         raise ValueError("Temporal input preparation requires the original seven-field batch")
     if isinstance(need_obs_dim, bool) or not isinstance(need_obs_dim, int) or need_obs_dim < 1:
@@ -452,33 +430,30 @@ def prepare_temporal_inputs(batch, device, need_obs_dim: int = 3):
         raise ValueError("Temporal batch dimensions disagree across concentration, sensors, mask or wind")
     _, _, H, W = conc_seq[:, 0, ...].shape
 
-    # 坐标归一化 [0, 1] 供 LNO 计算距离
+    # LNO uses distances in normalized coordinates.
     obs_pos_norm = obs_pos.clone()
     obs_pos_norm[..., 0] = obs_pos[..., 0] / max(1, W - 1)
     obs_pos_norm[..., 1] = obs_pos[..., 1] / max(1, H - 1)
 
-    # 1. 初始化通道 0 (Mask) 和 通道 1 (Sensor Values)
     mask_grid = torch.zeros(B, 1, H, W, device=device)
     val_grid_seq = torch.zeros(B, T, 1, H, W, device=device)
 
     for b in range(B):
-        valid_idx = obs_mask[b].bool() # 确保是布尔索引
+        valid_idx = obs_mask[b].bool()
         pos_b = obs_pos[b][valid_idx]
         if pos_b.numel() > 0:
             xs = pos_b[:, 0].clamp(0, W - 1).long()
             ys = pos_b[:, 1].clamp(0, H - 1).long()
 
-            # 门控掩码：仅在有传感器的地方标 1
             mask_grid[b, 0, ys, xs] = 1.0
 
-            # 稀疏观测值注入网格
             val_grid_seq[b, :, 0][:, ys, xs] = val_seq[b, :, :, 0][:, valid_idx]
 
     mask_grid_seq = mask_grid.unsqueeze(1).expand(-1, T, -1, -1, -1)
     u_grid_seq = wu.view(B, T, 1, 1, 1).expand(-1, -1, 1, H, W)
     v_grid_seq = wv.view(B, T, 1, 1, 1).expand(-1, -1, 1, H, W)
 
-    # 输入通道依次为观测掩码、浓度、两维风速。
+    # Channels: observation mask, measured concentration, wind u and wind v.
     x_seq = torch.cat([mask_grid_seq, val_grid_seq, u_grid_seq, v_grid_seq], dim=2).float()
 
     val_seq = _match_feat_dim(val_seq, need_obs_dim).float()
@@ -487,7 +462,7 @@ def prepare_temporal_inputs(batch, device, need_obs_dim: int = 3):
     return x_seq, obs_pos_norm, val_seq, obs_mask, conc_seq, wu, wv, src_mask
 
 
-def forward_model(model, batch, device, need_obs_dim: int = 3, print_obs_debug: bool = False):
+def forward_model(model, batch, device, need_obs_dim: int = 3):
     projection = getattr(model, "obs_val_mlp", None)
     if projection is not None and getattr(projection[0], "in_features", need_obs_dim) != need_obs_dim:
         raise ValueError(f"Observation width mismatch: configuration={need_obs_dim}, model={projection[0].in_features}; use the matching model configuration")
@@ -507,7 +482,6 @@ def forward_model(model, batch, device, need_obs_dim: int = 3, print_obs_debug: 
         x = x.float().to(memory_format=torch.channels_last); y = y.float()
         obs_val = _match_feat_dim(obs_val, need_obs_dim).float()
 
-        # 兼容静态模式的坐标归一化
         _, _, H, W = x.shape
         obs_pos_norm = obs_pos.clone()
         obs_pos_norm[..., 0] = obs_pos[..., 0] / max(1, W - 1)
@@ -523,10 +497,6 @@ def get_current_lr(optimizer: torch.optim.Optimizer):
             return group["lr"]
     return None
 
-# -------------------------------------------------
-# 训练/验证
-# -------------------------------------------------
-# 修改函数签名（加上最后两个参数）
 def train_one_epoch(model, loader, opt, loss_fn, device, amp: AmpHelper,
                     show_progress: bool = False, epoch: int | None = None, epochs: int | None = None,
                     supervise_src: bool = True, src_loss_w: float = 1.0, need_obs_dim: int = 3,
@@ -585,7 +555,6 @@ def train_one_epoch(model, loader, opt, loss_fn, device, amp: AmpHelper,
             if pred_c is not None:
                 pred_c = activate_concentration(pred_c, c_activation)
 
-            # 1. 主干浓度损失
             abs_err = torch.abs(pred_c - y_c)
             active_mask = y_c > active_threshold
             high_mask = y_c > high_threshold
@@ -602,9 +571,6 @@ def train_one_epoch(model, loader, opt, loss_fn, device, amp: AmpHelper,
             obs_consistency_loss = (sparse_observation_l1(pred_c, obs_pos_norm, obs_val_seq, obs_mask)
                                     if obs_consistency_weight != 0 else pred_c.new_zeros(()))
 
-            # ---------------------------------------------------------
-            # 3.全变分平滑损失
-            # ---------------------------------------------------------
             diff_h = torch.abs(pred_c[:, :, :, 1:, :] - pred_c[:, :, :, :-1, :])
             diff_w = torch.abs(pred_c[:, :, :, :, 1:] - pred_c[:, :, :, :, :-1])
             tv_loss = torch.mean(diff_h) + torch.mean(diff_w)
@@ -654,14 +620,11 @@ def train_one_epoch(model, loader, opt, loss_fn, device, amp: AmpHelper,
             if supervise_src and pred_src is not None and src_loss_w != 0:
                 src_loss_val = source_loss(pred_src, src_is_logit, src_mask, src_gauss_sigma)
 
-            # 3. 物理约束损失
             pde_loss_val = torch.zeros((), device=device, dtype=pred_c.dtype)
             if physics_criterion is not None and pde_weight > 0 and wu is not None:
                 pde_loss_val = physics_criterion(pred_c, wu, wv, src_mask)
 
-            # ---------------------------------------------------------
             # Diffusion prior: noise prediction and reverse mapping.
-            # ---------------------------------------------------------
             diff_loss_val = torch.tensor(0.0, device=device)
             if diff_weight > 0 and diffusion_unet is not None and noise_scheduler is not None:
                 _B, _T, _, _H, _W = pred_c.shape
@@ -670,7 +633,7 @@ def train_one_epoch(model, loader, opt, loss_fn, device, amp: AmpHelper,
                 prior_scale = augmentation_scale.view(-1,1,1,1)
                 y_pred_norm = torch.clamp(y_pred_diff / prior_scale, min=0.0, max=1.0) * 2.0 - 1.0
 
-                # 批量独立采样 t (大小为 _B)，并扩大采样范围 [10, 300] 提供稳定梯度
+                # Draw one diffusion time per sample.
                 t = torch.randint(10, 301, (_B,), device=device).long()
 
                 noise = torch.randn_like(y_pred_norm)
@@ -679,12 +642,11 @@ def train_one_epoch(model, loader, opt, loss_fn, device, amp: AmpHelper,
                 with torch.no_grad():
                     noise_pred = diffusion_unet(y_noisy, t, return_dict=False)[0]
 
-                    # 正确提取 alpha_bar 并 reshape 供 4D 张量广播计算
                     alpha_prod_t = noise_scheduler.alphas_cumprod[t].view(-1, 1, 1, 1)
                     sqrt_alpha_bar = alpha_prod_t.sqrt()
                     sqrt_one_minus = (1 - alpha_prod_t).sqrt()
 
-                    # 正确的 DDPM x_0 (Pseudo-GT) 反推数学公式
+                    # Recover x_0 from the frozen denoiser's noise estimate.
                     y_refined_norm = (y_noisy - sqrt_one_minus * noise_pred) / sqrt_alpha_bar
 
                 # Restore the concentration scale before computing the prior loss.
@@ -754,7 +716,7 @@ def train_one_epoch(model, loader, opt, loss_fn, device, amp: AmpHelper,
             "extra_weighted": extra_weight * extra_raw,
             "total": loss,
         }
-        # 一次传回全部标量，避免每个损失分量分别等待GPU；保留原Python累计顺序。
+        # Transfer scalar losses together to avoid per-term synchronization.
         packed_values=list(component_values.values())
         if src_loss_val is not None:
             packed_values.append(src_loss_val)
@@ -815,26 +777,20 @@ def compute_source_distance(pred_src_logits, source_mask):
     return distances.mean().item() if distances.numel() else math.nan
 
 def create_gaussian_window(window_size, sigma, channel, device):
-    """生成 2D 高斯滑动窗口 (用于严谨版 SSIM)"""
-    # 1. 生成 1D 高斯核
+    """Build a separable Gaussian window for SSIM."""
     gauss = torch.tensor([math.exp(-(x - window_size//2)**2 / float(2 * sigma**2)) for x in range(window_size)])
     gauss = gauss / gauss.sum()
 
-    # 2. 扩展为 2D 并在通道维度上复制
     _1D_window = gauss.unsqueeze(1)
     _2D_window = _1D_window.mm(_1D_window.t()).float().unsqueeze(0).unsqueeze(0)
     window = _2D_window.expand(channel, 1, window_size, window_size).contiguous().to(device)
     return window
 
 def compute_r2(pred, target):
-    """计算 R^2 决定系数 (Coefficient of Determination)"""
-    # 计算真实值的均值
+    """Coefficient of determination."""
     target_mean = torch.mean(target)
-    # 计算总平方和 (Total Sum of Squares)
     ss_tot = torch.sum((target - target_mean) ** 2)
-    # 计算残差平方和 (Residual Sum of Squares)
     ss_res = torch.sum((target - pred) ** 2)
-    # 增加 1e-8 防止分母为 0
     r2 = 1 - ss_res / (ss_tot + 1e-8)
     return r2.item()
 
@@ -877,7 +833,7 @@ def compute_rigorous_ssim(pred, target, window_size=11, sigma=1.5, data_range=1.
 
 
 def compute_crop_ssim(pred, target, threshold: float = 0.005, pad: int = 10) -> float:
-    """只在烟羽包围盒内计算 SSIM，避免大面积零背景把 SSIM 虚高。"""
+    """Restrict SSIM to the plume bounding box to exclude empty background."""
     if pred.dim() == 5:
         b, t, c, h, w = pred.shape
         pred = pred.reshape(b * t, c, h, w)
@@ -1007,9 +963,6 @@ def evaluate(model, loader, device, amp: AmpHelper, show_progress: bool = False,
            "src": (avg(losses_s), avg(dists_s))}
     return out["src"] if eval_head == "src" else out["c"]
 
-# -------------------------------------------------
-# 主程序
-# -------------------------------------------------
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--algo", type=str, required=True,
@@ -1020,12 +973,12 @@ def main():
                        "lmo_lno", "lmo_modular", "pinn",
                    ])
     p.add_argument("--grid-size", type=int, default=128)
-    p.add_argument("--data-root", type=str, default=None)
+    p.add_argument("--data-root", required=True, help="Simulation HDF5 file")
     p.add_argument("--epochs", type=int, default=50)
-    p.add_argument("--training-samples", type=int, default=9000)
+    p.add_argument("--training-samples", type=int, default=0, help="Training record cap (0: all)")
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--grad-accum-steps", type=int, default=1,
-                   help="梯度累积步数；显存不足时用小 batch 保持等效批量。")
+                   help="Number of batches per optimizer step.")
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=1e-5)
     p.add_argument("--scheduler", type=str, default="cosine", choices=["cosine", "step"])
@@ -1038,22 +991,21 @@ def main():
     p.add_argument("--conv-integration", type=str, default="dw_sep", choices=["dw_sep", "conv3x3"])
     p.add_argument("--lno-mode", type=str, default="attn", choices=["attn", "scatter"])
     p.add_argument("--num-workers", type=int, default=4)
-    p.add_argument("--outdir", type=str, default="runs")
+    p.add_argument("--outdir", type=str, default=None)
     p.add_argument("--run-name", type=str, default=None,
-                   help="可选：固定本次运行名称，便于批量实验定位日志和权重。")
-    p.add_argument("--checkpoint-dir", type=str, default="checkpoints",
-                   help="checkpoint 输出文件夹。")
+                   help="Name for logs and checkpoint files.")
+    p.add_argument("--metrics-dir", help="Log directory for this run")
+    p.add_argument("--checkpoint-dir", help="Defaults to <outdir>/checkpoints")
     p.add_argument("--init-checkpoint", type=str, default=None,
-                   help="可选：加载已有 checkpoint 作为初始化权重（仅加载 state_dict）。")
+                   help="Initialize model weights without restoring optimizer state.")
     p.add_argument("--resume", type=str, default=None,
-                   help="可选：从指定的 checkpoint 恢复完整训练状态（断点续训）。")
+                   help="Restore training state from the latest checkpoint.")
     p.add_argument("--supervise-src", action="store_true")
     p.add_argument("--no-supervise-src", dest="supervise_src", action="store_false")
     p.set_defaults(supervise_src=True)
     p.add_argument("--src-loss-weight", type=float, default=0.05)
-    # ===== 【权重与预热控制参数】 =====
-    p.add_argument("--pde-weight", type=float, default=0.1, help="物理PDE损失的最终目标权重")
-    p.add_argument("--pde-warmup", type=int, default=15, help="物理损失退火预热的Epoch数")
+    p.add_argument("--pde-weight", type=float, default=0.1, help="Target PDE loss weight.")
+    p.add_argument("--pde-warmup", type=int, default=15, help="PDE warmup epochs.")
     p.add_argument("--pde-dx", type=float, default=200.0 / 127.0)
     p.add_argument("--pde-dy", type=float, default=200.0 / 127.0)
     p.add_argument("--pde-dt", type=float, default=1.0)
@@ -1062,8 +1014,7 @@ def main():
     p.add_argument("--diff-start-epoch", type=int, default=25)
     p.add_argument("--diff-warmup-epochs", type=int, default=10)
     p.add_argument("--no-diffusion-prior", action="store_true")
-    p.add_argument("--diffusion-checkpoint", type=str, default="diffusion_checkpoints/best_diffusion_prior.pth",
-                   help="Diffusion Prior 预训练权重路径（仅在 diff-weight>0 且未开启 --no-diffusion-prior 时使用）。")
+    p.add_argument("--diffusion-checkpoint", help="Frozen prior for positive diffusion weight")
     p.add_argument("--c-activation", type=str, default="identity", choices=["sigmoid", "softplus", "identity"])
     p.add_argument("--tv-weight", type=float, default=0.0)
     p.add_argument("--detail-grad-weight", type=float, default=0.05)
@@ -1080,64 +1031,70 @@ def main():
     p.add_argument("--high-threshold", type=float, default=0.02)
     p.add_argument("--best-metric", type=str, default="quality", choices=["quality", "rmse", "active_rmse", "high_rmse"])
     p.add_argument("--quality-active-weight", type=float, default=0.5,
-                   help="quality 选模中 Active-RMSE 的权重（0 表示只用 RMSE/MAE/Grad-RMSE/SSIM 四项）。")
+                   help="Weight of active RMSE in validation quality.")
     p.add_argument("--reference-rmse", type=float, default=None,
-                   help="可选：用于打印/记录的对照 RMSE（不再影响 quality 选模）。")
+                   help="Optional RMSE reference for validation logging.")
     p.add_argument("--reference-mae", type=float, default=None,
-                   help="可选：用于打印/记录的对照 MAE（不再影响 quality 选模）。")
+                   help="Optional MAE reference for validation logging.")
     p.add_argument("--reference-grad-rmse", type=float, default=None,
-                   help="可选：用于打印/记录的对照 Grad-RMSE（不再影响 quality 选模）。")
+                   help="Optional gradient RMSE reference for validation logging.")
     p.add_argument("--reference-ssim", type=float, default=None,
-                   help="可选：用于打印/记录的对照 SSIM（不再影响 quality 选模）。")
+                   help="Optional SSIM reference for validation logging.")
     p.add_argument("--mambano-backbone", type=str, default="modified", choices=["stable", "modified"])
     p.add_argument("--use-gcn", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--use-scan",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="是否启用 MambaNO 的二维扫描模块；组合消融可用 --no-use-scan 关闭。",
+        help="Enable spatial scanning.",
     )
     p.add_argument(
         "--use-convgru",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="是否启用瓶颈层ConvGRU；Scan-only消融使用 --no-use-convgru。",
+        help="Enable the bottleneck ConvGRU.",
     )
-    # ================================
     p.add_argument("--src-gauss-sigma", type=float, default=6.0)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--eval-head", type=str, choices=["c", "src"], default="c")
     p.add_argument("--no-progress", action="store_true")
     p.add_argument("--force-progress", action="store_true",
-                   help="即使 stdout/stderr 被总控脚本转发，也强制显示 tqdm 进度。")
+                   help="Show progress even when output is redirected.")
     p.add_argument("--early-stop-patience", type=int, default=0)
     p.add_argument("--early-stop-min-delta", type=float, default=0.0)
     p.add_argument("--early-stop-start-epoch", type=int, default=1,
-                   help="早停开始生效的 epoch（避免在 PDE/Diffusion 介入前就提前结束训练）。")
+                   help="First epoch eligible for early stopping.")
     p.add_argument("--skip-final-test", action="store_true",
-                   help="仅用于超参数校准：跳过测试集评估，避免用测试集反复调参。")
+                   help="End after validation without evaluating the test split.")
     p.add_argument("--no-amp", action="store_true")
     p.add_argument("--obs-val-dim", type=int, default=3)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--stride", type=int, default=1, help="滑动窗口步长(设为1的话追求极限精度)")
-    p.add_argument("--seq_len", type=int, default=8, help="每次输入网络的时间步长度")
+    p.add_argument("--stride", type=int, default=1, help="Stride between windows.")
+    p.add_argument("--seq-len", "--seq_len", type=int, default=8, help="Frames per input window.")
     args = p.parse_args()
-
-    from torch.utils.tensorboard import SummaryWriter
+    if args.resume and args.init_checkpoint:
+        p.error("Choose --resume or --init-checkpoint, not both")
+    if args.epochs < 1 or args.batch_size < 1 or args.grad_accum_steps < 1:
+        p.error("epochs, batch-size and grad-accum-steps must be positive")
+    if args.run_name and (Path(args.run_name).name != args.run_name or args.run_name in {".", ".."}):
+        p.error("--run-name must be a single directory name")
 
     seed_all(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if args.algo.lower() == "mambano" and device.type != "cuda":
-        raise RuntimeError(
-            "CUDA is unavailable. MambaNO/LIFT requires the CUDA selective_scan kernel; "
-            "training was stopped before dataset/model initialization. Restore GPU access "
-            "and rerun with --resume to reuse the latest checkpoint."
-        )
-    os.makedirs(args.outdir, exist_ok=True)
-    run_name = args.run_name or f"{args.algo}_g{args.grid_size}_{int(time.time())}"
-    log_dir = os.path.join(args.outdir, run_name)
-    Path(log_dir).mkdir(parents=True, exist_ok=True)
-    writer = SummaryWriter(log_dir=log_dir)
+    if args.algo.startswith(("mambano", "vanilla_mambano")) and device.type != "cuda":
+        raise RuntimeError("LIFT requires CUDA and the Mamba selective-scan extension")
+    run_name = args.run_name or args.algo
+    outdir = Path(args.outdir or f"runs/{run_name}")
+    log_dir = Path(args.metrics_dir) if args.metrics_dir else outdir / (args.run_name or "metrics")
+    ckpt_dir = Path(args.checkpoint_dir) if args.checkpoint_dir else outdir / "checkpoints"
+    config_path = (log_dir if args.run_name and not args.metrics_dir else outdir) / "config.json"
+    latest = ckpt_dir / f"latest_{run_name}.pth"
+    if args.resume:
+        if Path(args.resume).resolve() != latest.resolve():
+            p.error(f"Use the original output directory and --resume {latest}")
+    elif (config_path.exists() or (log_dir / "log.csv").exists() or latest.exists()
+          or any(ckpt_dir.glob(f"best*_{run_name}.pth"))):
+        raise FileExistsError(f"Output already exists for {run_name}; choose a fresh directory or --resume")
 
     # Data
     startup_started_at = time.time()
@@ -1160,7 +1117,7 @@ def main():
     print("[Stage] loading first batch and checking tensor shapes", flush=True)
     first_batch = next(iter(train_loader))
     print(f"[Stage] first batch ready | elapsed={format_duration(time.time() - first_batch_started_at)}", flush=True)
-    if len(first_batch) == 7: # 如果是7元组(时序数据)
+    if len(first_batch) == 7:
         in_ch = 4
         out_ch = 1
         max_sensors = int(first_batch[2].shape[2])
@@ -1183,37 +1140,28 @@ def main():
     if args.init_checkpoint:
         init_path = Path(args.init_checkpoint).expanduser()
         if not init_path.exists():
-            raise FileNotFoundError(f"[Init] 指定的 checkpoint 不存在: {init_path}")
+            raise FileNotFoundError(f"[Init] Missing checkpoint: {init_path}")
         blob = torch.load(str(init_path), map_location=device)
         check_partition(blob, data_partition)
         state_dict = blob.get("state_dict", blob)
         if not isinstance(state_dict, dict):
-            raise RuntimeError(f"[Init] checkpoint {init_path} 不包含 state_dict。")
+            raise RuntimeError(f"[Init] checkpoint {init_path} does not contain state_dict")
         cleaned = {
             k.replace("module.", "", 1) if k.startswith("module.") else k: v
             for k, v in state_dict.items()
         }
-        incompat = model.load_state_dict(cleaned, strict=False)
-        missing = list(getattr(incompat, "missing_keys", []))
-        unexpected = list(getattr(incompat, "unexpected_keys", []))
-        if missing:
-            print(f"[Init] 警告：缺失 {len(missing)} 个权重，例如 {missing[:5]}")
-        if unexpected:
-            print(f"[Init] 警告：出现 {len(unexpected)} 个冗余权重，例如 {unexpected[:5]}")
+        model.load_state_dict(cleaned, strict=True)
         init_epoch = blob.get("epoch", None)
         if init_epoch is not None:
-            print(f"[Init] 已加载 checkpoint (epoch={init_epoch}) -> {init_path}")
+            print(f"[Init] Loaded checkpoint (epoch={init_epoch}) -> {init_path}")
         else:
-            print(f"[Init] 已加载 checkpoint -> {init_path}")
+            print(f"[Init] Loaded checkpoint -> {init_path}")
 
     if any(torch.is_complex(p) for p in model.parameters()):
         if not args.no_amp:
             print("[AMP] Detected complex-valued parameters; disabling AMP for stability.")
         args.no_amp = True
 
-    # -------------------------------------------------
-    # 1. 全局实例化物理损失模块（放在优化器之前）
-    # -------------------------------------------------
     physics_criterion = PhysicsLoss(
         dx=args.pde_dx,
         dy=args.pde_dy,
@@ -1229,6 +1177,8 @@ def main():
     use_prior = args.algo in {"mambano", "mambano_no_lno"} and not args.no_diffusion_prior and args.diff_weight > 0
     diffusion_unet = noise_scheduler = None
     if use_prior:
+        if not args.diffusion_checkpoint:
+            p.error("A positive diffusion weight requires --diffusion-checkpoint")
         diffusion_unet, noise_scheduler = load_prior(
             args.diffusion_checkpoint, train_loader.dataset, args.grid_size, args.seq_len, device
         )
@@ -1247,7 +1197,7 @@ def main():
             if epoch < args.warmup_epochs and args.warmup_epochs > 0:
                 return float(epoch + 1) / float(args.warmup_epochs)
             progress = (epoch - args.warmup_epochs) / max(1, (args.epochs - args.warmup_epochs))
-            return 0.5 * (1.0 + np.cos(np.pi * progress))
+            return float(0.5 * (1.0 + np.cos(np.pi * progress)))
         sch = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lr_lambda)
     else:
         sch = torch.optim.lr_scheduler.StepLR(opt, step_size=args.scheduler_step, gamma=args.scheduler_gamma)
@@ -1256,9 +1206,9 @@ def main():
     amp = AmpHelper(enabled=not args.no_amp)
 
     # Checkpoints
-    ckpt_dir = Path(args.checkpoint_dir); ckpt_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
     ckpt_best = ckpt_dir / f"best_{run_name}.pth"
-    ckpt_latest = ckpt_dir / f"latest_{run_name}.pth"
+    ckpt_latest = latest
     metric_paths = {
         "rmse": ckpt_dir / f"best_rmse_{run_name}.pth",
         "mae": ckpt_dir / f"best_mae_{run_name}.pth",
@@ -1267,27 +1217,6 @@ def main():
     }
     ckpt_beats_reference = ckpt_dir / f"best_beats_reference_{run_name}.pth"
 
-    # CSV log (包含所有物理和图像指标)
-    csv_path = (
-        Path(log_dir) / f"log_resume_{int(time.time())}.csv"
-        if args.resume
-        else Path(log_dir) / "log.csv"
-    )
-    print(f"[Log] CSV -> {csv_path}")
-    with open(csv_path, "w") as f:
-        f.write(
-            "epoch,train_l1,train_src_bce,train_data_loss,"
-            "train_pde_raw,train_pde_weighted,train_diff_raw,train_diff_weighted,train_total_loss,"
-            "pde_weight,diff_weight,"
-            "val_MSE,val_RMSE,val_GradRMSE,val_SSIM,val_MAE,"
-            "val_Active_RMSE,val_Active_MAE,val_Active_Rel_L1,"
-            "val_High_RMSE,val_Crop_SSIM,val_R2,"
-            "val_QualityScore,val_BeatsReference,"
-            "val_src_bce,val_Src_Dist,"
-            "epoch_seconds,run_elapsed_seconds,run_eta_seconds\n"
-        )
-
-    #：现在我们用 RMSE 来作为保存最佳模型的监控指标（越小越好）
     best_metric = float("inf")
     best_individual = {"rmse": float("inf"), "mae": float("inf"), "grad_rmse": float("inf"), "ssim": float("-inf")}
     best_reference_score = float("inf")
@@ -1299,7 +1228,7 @@ def main():
     if args.resume:
         resume_path = Path(args.resume).expanduser()
         if not resume_path.exists():
-            raise FileNotFoundError(f"[Resume] 找不到断点文件: {resume_path}")
+            raise FileNotFoundError(f"[Resume] Missing checkpoint: {resume_path}")
         print(f"[Resume] {resume_path}")
         checkpoint = torch.load(resume_path, map_location=device)
         check_partition(checkpoint, data_partition)
@@ -1307,12 +1236,10 @@ def main():
                 or checkpoint.get("algo", args.algo) != args.algo):
             raise ValueError("Resume checkpoint uses a different training protocol or architecture")
 
-        # 1. 恢复模型和物理算子权重
         model.load_state_dict(checkpoint["state_dict"], strict=True)
         if "physics_state" in checkpoint:
             physics_criterion.load_state_dict(checkpoint["physics_state"])
 
-        # 2. 恢复 Epoch 和最佳指标
         start_epoch = checkpoint.get("epoch", 0) + 1
         best_metric = checkpoint.get("best_val_metric", checkpoint.get("best_val_rmse", float("inf")))
         saved_best_individual = checkpoint.get("best_individual")
@@ -1326,29 +1253,43 @@ def main():
             quality_anchor = tuple(float(value) for value in saved_quality_anchor)
         no_improve = int(checkpoint.get("no_improve", 0))
 
-        # 3. 恢复优化器和调度器
-        if "optimizer_state_dict" in checkpoint:
-            opt.load_state_dict(checkpoint["optimizer_state_dict"])
-            if "scheduler_state_dict" in checkpoint:
-                sch.load_state_dict(checkpoint["scheduler_state_dict"])
-            print("[Resume] 成功恢复 Optimizer 和 Scheduler 状态。")
-        else:
-            print("[警告] 该 Checkpoint 中没有优化器状态！AdamW 将重新初始化。")
-            # 仅保留模型参数的断点需要恢复学习率进度。
-            print(f"[Resume] 正在将学习率调度器快进到 Epoch {start_epoch}...")
-            for _ in range(start_epoch - 1):
-                sch.step()
+        if start_epoch > args.epochs:
+            raise ValueError("The checkpoint already reached the requested epoch count")
+        if checkpoint["best_metric_name"] != args.best_metric:
+            raise ValueError("Validation selection metric differs from resume checkpoint")
+        opt.load_state_dict(checkpoint["optimizer_state_dict"])
+        sch.load_state_dict(checkpoint["scheduler_state_dict"])
+        if amp.enabled:
+            amp.scaler.load_state_dict(checkpoint["scaler_state_dict"])
         print(f"[Resume] Epoch {start_epoch}, best validation {args.best_metric}: {best_metric:.4f}")
+
+    log_dir.mkdir(parents=True, exist_ok=True)
+    suffix = f"_resume_{time.time_ns()}" if args.resume else ""
+    with config_path.with_name(f"config{suffix}.json").open("x", encoding="utf-8") as stream:
+        json.dump({"arguments": vars(args), "partition": data_partition, "protocol": protocol,
+                   "architecture": arch, "device": str(device), "amp": amp.enabled}, stream, indent=2)
+    from torch.utils.tensorboard import SummaryWriter
+    writer = SummaryWriter(log_dir=str(log_dir))
+    csv_path = log_dir / f"log{suffix}.csv"
+    with csv_path.open("x", encoding="utf-8") as f:
+        f.write(
+            "epoch,train_l1,train_src_bce,train_data_loss,"
+            "train_pde_raw,train_pde_weighted,train_diff_raw,train_diff_weighted,train_total_loss,"
+            "pde_weight,diff_weight,"
+            "val_MSE,val_RMSE,val_GradRMSE,val_SSIM,val_MAE,"
+            "val_Active_RMSE,val_Active_MAE,val_Active_Rel_L1,"
+            "val_High_RMSE,val_Crop_SSIM,val_R2,"
+            "val_QualityScore,val_BeatsReference,"
+            "val_src_bce,val_Src_Dist,"
+            "epoch_seconds,run_elapsed_seconds,run_eta_seconds\n"
+        )
 
     training_started_at = time.time()
     try:
         for epoch in range(start_epoch, args.epochs + 1):
             epoch_started_at = time.time()
 
-            # ==================================================
-            # 动态退火预热 (Dynamic Annealing Warm-up)
-            # 计算当前的物理损失权重：前 pde_warmup 个 epoch 线性升温到 args.pde_weight，之后保持不变
-            # ==================================================
+            # Ramp the PDE weight linearly to its target.
             if args.pde_warmup <= 0:
                 current_pde_weight = args.pde_weight
             else:
@@ -1392,9 +1333,6 @@ def main():
                                  grad_accum_steps=args.grad_accum_steps)
             tr = train_stats["main"]
             tr_src = train_stats["src"]
-            # ---------------------------------------------------------
-            # 1. 验证集评估 (接收全新的 5 个浓度指标)
-            # ---------------------------------------------------------
             mse_c, rmse_c, g_rmse_c, ssim_c, mae_c, active_rmse_c, active_mae_c, rel_l1_c, high_rmse_c, crop_ssim_c, r2_c = evaluate(model, val_loader, device, amp, show_progress=show_progress,
                                    split="Val", eval_head="c", need_obs_dim=args.obs_val_dim,
                                    src_gauss_sigma=args.src_gauss_sigma,
@@ -1428,9 +1366,6 @@ def main():
 
             sch.step()
 
-            # ---------------------------------------------------------
-            # 2. TensorBoard 记录
-            # ---------------------------------------------------------
             writer.add_scalar("loss/train_l1", tr, epoch)
             if not math.isnan(tr_src):
                 writer.add_scalar("loss/train_src_bce", tr_src, epoch)
@@ -1446,7 +1381,6 @@ def main():
             writer.add_scalar("metric/val_Grad_RMSE", g_rmse_c, epoch)
             writer.add_scalar("metric/val_SSIM", ssim_c, epoch)
 
-            # 浓度场指标
             writer.add_scalar("metric/val_MAE", mae_c, epoch)
             writer.add_scalar("metric/val_Active_RMSE", active_rmse_c, epoch)
             writer.add_scalar("metric/val_Active_MAE", active_mae_c, epoch)
@@ -1464,9 +1398,6 @@ def main():
                 writer.add_scalar("loss/val_src_bce", vl_s, epoch)
                 writer.add_scalar("metric/val_source_pixel_error", vl_dist, epoch)
 
-            # ---------------------------------------------------------
-            # 3. CSV 记录 ( 严格按照新表头顺序写入)
-            # ---------------------------------------------------------
             epoch_seconds = time.time() - epoch_started_at
             run_elapsed_seconds = time.time() - training_started_at
             completed_this_run = epoch - start_epoch + 1
@@ -1485,9 +1416,6 @@ def main():
                         f"{vl_s:.6f},{vl_dist:.6f},"
                         f"{epoch_seconds:.3f},{run_elapsed_seconds:.3f},{run_eta_seconds:.3f}\n")
 
-            # ---------------------------------------------------------
-            # 4. 早停机制 (Early Stopping)
-            # ---------------------------------------------------------
             monitor_metric = {
                 "quality": quality_score,
                 "rmse": rmse_c,
@@ -1559,12 +1487,13 @@ def main():
                             "beats_reference": True, "arch": arch,
                             "algo": args.algo, "grid_size": args.grid_size}, ckpt_beats_reference)
 
-            # 每轮保存完整训练状态，服务器中断后可精确从最近一轮恢复。
+            # Save optimizer and schedule state at epoch boundaries.
             torch.save({"epoch": epoch, "data_partition": data_partition, "protocol": protocol,
                         "state_dict": model.state_dict(),
                         "optimizer_state_dict": opt.state_dict(),
                         "scheduler_state_dict": sch.state_dict(),
                         "physics_state": physics_criterion.state_dict(),
+                        "scaler_state_dict": amp.scaler.state_dict() if amp.enabled else None,
                         "best_val_metric": best_metric, "best_metric_name": args.best_metric,
                         "best_val_mse": mse_c,
                         "best_val_rmse": rmse_c, "best_val_active_rmse": active_rmse_c,
@@ -1579,9 +1508,6 @@ def main():
                         "arch": arch, "algo": args.algo,
                         "grid_size": args.grid_size}, ckpt_latest)
 
-            # ---------------------------------------------------------
-            # 5. 控制台打印
-            # ---------------------------------------------------------
             print(f"[{epoch:03d}/{args.epochs}] train(L1)={tr:.4f} | "
                   f"parts(data/pde/diff)={train_stats['data']:.4f}/{train_stats['pde_weighted']:.4g}/{train_stats['diff_weighted']:.4g} | "
                   f"RMSE={rmse_c:.4f} ActiveRMSE={active_rmse_c:.4f} HighRMSE={high_rmse_c:.4f} "
@@ -1600,12 +1526,10 @@ def main():
                 break
 
         if args.skip_final_test:
-            print("\n[Calibration] 跳过测试集评估；本次结果仅用于验证集选参。")
+            print("\n[Calibration] Test evaluation disabled.")
             return
 
-        # =========================================================
-        # 最优测试阶段 (FINAL TEST RESULT)
-        # =========================================================
+        # Evaluate only the validation-selected checkpoint.
         if not ckpt_best.is_file():
             raise FileNotFoundError(f"No validation-selected checkpoint: {ckpt_best}")
         state = torch.load(ckpt_best, map_location=device)
@@ -1634,7 +1558,8 @@ def main():
               f"Active-Rel-L1 = {t_rel_l1:.2f}% | HighRMSE = {t_high_rmse:.4f} | R2 = {t_r2:.4f} | "
               f"Source_BCE = {t_s_bce:.4f} | Source_Dist = {t_s_dist:.2f}px")
     finally:
-        writer.flush(); writer.close()
+        writer.flush()
+        writer.close()
 
 if __name__ == "__main__":
     main()

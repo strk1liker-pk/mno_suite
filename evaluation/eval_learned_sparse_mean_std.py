@@ -3,12 +3,12 @@ from __future__ import annotations
 import argparse
 import csv
 import math
-import os
 import time
 from pathlib import Path
 
 import torch
 
+from datasets.paths import add_data_options, sample_path
 from datasets.splits import check_partition
 from train import (
     evaluation_concentration,
@@ -19,17 +19,8 @@ from train import (
 )
 
 
-RATIO_FILES = {
-    "0.5pct": "0p5pct",
-    "1pct": "1pct",
-    "2pct": "2pct",
-    "5pct": "5pct",
-    "10pct": "10pct",
-    "15pct": "15pct",
-    "20pct": "20pct",
-}
-
 PRESET_ARCH = {
+    "lift": ("mambano", 32, 8),
     "ours": ("mambano", 32, 8),
     "mambano": ("mambano", 32, 8),
     "lmo": ("lmo", 32, 8),
@@ -61,12 +52,6 @@ METRIC_KEYS = [
     "Crop_SSIM",
     "R2",
 ]
-
-
-def dataset_path(data_dir: Path, ratio: str) -> Path:
-    if ratio not in RATIO_FILES:
-        raise ValueError(f"未知 ratio: {ratio}")
-    return data_dir / f"avbp_structured_dataset_128_sparse_{RATIO_FILES[ratio]}.h5"
 
 
 def format_duration(seconds: float) -> str:
@@ -106,7 +91,7 @@ def clean_state_dict(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Ten
 
 def load_checkpoint(path: Path, device: torch.device) -> tuple[dict[str, torch.Tensor], dict[str, object]]:
     if not path.is_file():
-        raise FileNotFoundError(f"checkpoint 不存在: {path}")
+        raise FileNotFoundError(f"Missing checkpoint: {path}")
     blob = torch.load(str(path), map_location=device, weights_only=True)
     if isinstance(blob, dict) and isinstance(blob.get("state_dict"), dict):
         state_dict = blob["state_dict"]
@@ -115,7 +100,7 @@ def load_checkpoint(path: Path, device: torch.device) -> tuple[dict[str, torch.T
         state_dict = blob
         meta = {}
     else:
-        raise TypeError(f"不支持的 checkpoint 类型: {type(blob).__name__}")
+        raise TypeError(f"Unsupported checkpoint type: {type(blob).__name__}")
     return clean_state_dict(state_dict), meta
 
 
@@ -123,7 +108,7 @@ def load_resolution_transfer_state(
     model: torch.nn.Module,
     state_dict: dict[str, torch.Tensor],
 ) -> tuple[object, list[str]]:
-    """跨分辨率时只重建由网格尺寸决定的非学习缓冲区。"""
+    """Rebuild only nonlearned buffers determined by the grid size."""
     model_state = model.state_dict()
     derived_suffixes = ("lno_grid", "up_filter", "down_filter")
     filtered: dict[str, torch.Tensor] = {}
@@ -131,7 +116,7 @@ def load_resolution_transfer_state(
     bad_shapes: list[str] = []
     unexpected = sorted(set(state_dict) - set(model_state))
     if unexpected:
-        raise RuntimeError(f"跨分辨率加载出现checkpoint冗余参数: {unexpected[:8]}")
+        raise RuntimeError(f"Unexpected checkpoint parameters: {unexpected[:8]}")
 
     for key, value in state_dict.items():
         target = model_state[key]
@@ -145,12 +130,12 @@ def load_resolution_transfer_state(
 
     if bad_shapes:
         raise RuntimeError(
-            "跨分辨率加载发现学习参数形状不一致，不能安全忽略: " + "；".join(bad_shapes[:8])
+            "Incompatible learned parameters: " + "; ".join(bad_shapes[:8])
         )
     result = model.load_state_dict(filtered, strict=False)
     missing = sorted(getattr(result, "missing_keys", []))
     if missing != sorted(skipped):
-        raise RuntimeError(f"跨分辨率加载缺失项超出允许范围: missing={missing[:8]} skipped={skipped[:8]}")
+        raise RuntimeError(f"Unexpected missing parameters: missing={missing[:8]} skipped={skipped[:8]}")
     return result, skipped
 
 
@@ -209,64 +194,30 @@ def progress_message(
     )
 
 
-def cuda_diagnostics(requested_device: str) -> None:
-    visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", "<unset>")
-    ld_library_path = os.environ.get("LD_LIBRARY_PATH", "")
-    ld_head = ld_library_path.split(":")[0] if ld_library_path else "<empty>"
-    print(
-        "[CUDA] "
-        f"requested={requested_device} "
-        f"torch={torch.__version__} "
-        f"torch_cuda={torch.version.cuda} "
-        f"is_available={torch.cuda.is_available()} "
-        f"device_count={torch.cuda.device_count()} "
-        f"CUDA_VISIBLE_DEVICES={visible_devices} "
-        f"LD_LIBRARY_PATH_first={ld_head}",
-        flush=True,
-    )
-    if torch.cuda.is_available():
-        names = [torch.cuda.get_device_name(index) for index in range(torch.cuda.device_count())]
-        print(f"[CUDA] devices={names}", flush=True)
-
-
 def resolve_device(args: argparse.Namespace) -> torch.device:
-    cuda_diagnostics(args.device)
-    requested = args.device.lower()
-    preset = args.preset.lower()
-    mamba_presets = {"ours", "mambano"}
-
-    if requested.startswith("cuda"):
-        if not torch.cuda.is_available():
-            raise RuntimeError(
-                "CUDA 不可用，已停止评估。Ours/MambaNO 依赖 mamba_ssm 的 CUDA selective_scan，"
-                "不能在 CPU 上运行。请先在同一个 mamba 环境里确认 "
-                "`python -c \"import torch; print(torch.cuda.is_available())\"` 输出 True。"
-            )
-        return torch.device(requested)
-
-    if preset in mamba_presets:
-        raise RuntimeError(
-            "当前 preset 是 Ours/MambaNO，但 --device 被设为 CPU。"
-            "该模型依赖 CUDA selective_scan，不能 CPU 评估。"
-        )
-    return torch.device("cpu")
+    device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA unavailable. Select --device cpu for CPU-compatible models.")
+    if device.type != "cuda" and args.preset.lower() in {"ours", "mambano", "lift"}:
+        raise RuntimeError("LIFT requires CUDA selective scan")
+    return device
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--preset", default="ours", help="模型预设名，如 ours/fno/cno/deeponet/resnet/unet/pfs/lmo/pinn/recfno/lstm")
+    parser.add_argument("--preset", default="ours", help="Architecture preset (e.g. lift, fno, resnet).")
     parser.add_argument("--model-name", default=None)
     parser.add_argument("--algo", default=None)
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--ratio", default="1pct", choices=list(RATIO_FILES))
-    parser.add_argument("--data-root", default=None)
+    parser.add_argument("--ratio", default="1pct")
+    add_data_options(parser)
     parser.add_argument("--data-dir", default="data")
     parser.add_argument("--expect-pde-weight", type=float)
     parser.add_argument("--expect-diff-weight", type=float)
     parser.add_argument("--outdir", required=True)
     parser.add_argument("--split", default="test", choices=["val", "test"])
     parser.add_argument("--grid-size", type=int, default=128)
-    parser.add_argument("--training-samples", type=int, default=4048)
+    parser.add_argument("--training-samples", type=int, default=0)
     parser.add_argument("--seq-len", type=int, default=8)
     parser.add_argument("--stride", type=int, default=1)
     parser.add_argument("--batch-size", type=int, default=1)
@@ -280,31 +231,33 @@ def main() -> None:
         "--use-scan",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="没有从 checkpoint arch 读到 use_scan 时使用的 MambaNO 扫描开关。",
+        help="Spatial scan setting if absent from the checkpoint.",
     )
     parser.add_argument(
         "--use-convgru",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="没有从checkpoint arch读到use_convgru时使用的ConvGRU开关。",
+        help="ConvGRU setting if absent from the checkpoint.",
     )
     parser.add_argument("--c-activation", choices=["identity", "sigmoid", "softplus"])
     parser.add_argument("--active-threshold", type=float, default=0.005)
     parser.add_argument("--high-threshold", type=float, default=0.02)
     parser.add_argument("--max-samples", type=int, default=0)
     parser.add_argument("--progress-every", type=int, default=25)
-    parser.add_argument("--allow-partial-load", action="store_true")
     parser.add_argument(
         "--resolution-transfer",
         action="store_true",
-        help="从不同训练网格加载checkpoint，仅重建尺寸相关的非学习缓冲区。",
+        help="Allow transfer to another grid by rebuilding size-dependent buffers.",
     )
-    parser.add_argument("--device", default="cuda", help="评估设备。默认 cuda；Ours/MambaNO 不能使用 cpu。")
+    parser.add_argument("--device", default="cuda", help="Evaluation device. LIFT requires CUDA.")
     args = parser.parse_args()
 
-    data_root = Path(args.data_root) if args.data_root else dataset_path(Path(args.data_dir), args.ratio)
+    data_root = sample_path(args.data_dir, args.ratio, args.data_template,
+                            data_root=args.data_root, grid_size=args.grid_size)
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
+    if any((outdir / name).exists() for name in ("per_sample_metrics.csv", "summary_mean_std.csv")):
+        raise FileExistsError(f"Evaluation already exists. Select a fresh --outdir: {outdir}")
 
     device = resolve_device(args)
     print(f"[Device] {device}", flush=True)
@@ -359,7 +312,7 @@ def main() -> None:
             flush=True,
         )
     else:
-        result = model.load_state_dict(state_dict, strict=not args.allow_partial_load)
+        result = model.load_state_dict(state_dict, strict=True)
     print(
         f"[Load] algo={algo} missing={len(getattr(result, 'missing_keys', []))} "
         f"unexpected={len(getattr(result, 'unexpected_keys', []))}",
@@ -412,10 +365,10 @@ def main() -> None:
                 print(progress_message(args, done, total_samples, started_at, rows), flush=True)
 
     if not rows:
-        raise RuntimeError("没有评估到任何样本。")
+        raise RuntimeError("No samples evaluated.")
 
     per_sample_path = outdir / "per_sample_metrics.csv"
-    with open(per_sample_path, "w", encoding="utf-8", newline="") as stream:
+    with open(per_sample_path, "x", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
@@ -436,9 +389,7 @@ def main() -> None:
         "samples": len(rows),
         "expected_samples": len(loader.dataset),
         "sample_count_ok": "yes" if len(rows) == len(loader.dataset) else "no",
-        "load_mode": "resolution_transfer" if args.resolution_transfer else (
-            "partial" if result.missing_keys or result.unexpected_keys else "strict"
-        ),
+        "load_mode": "resolution_transfer" if args.resolution_transfer else "strict",
         "missing_keys": len(result.missing_keys),
         "unexpected_keys": len(result.unexpected_keys),
         "checkpoint": str(Path(args.checkpoint)),
@@ -454,7 +405,7 @@ def main() -> None:
         summary[f"{key}_std"] = std_values(values)
 
     summary_path = outdir / "summary_mean_std.csv"
-    with open(summary_path, "w", encoding="utf-8", newline="") as stream:
+    with open(summary_path, "x", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(summary.keys()))
         writer.writeheader()
         writer.writerow(summary)

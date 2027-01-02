@@ -4,7 +4,6 @@ import argparse
 import csv
 import math
 import time
-import traceback
 from pathlib import Path
 
 import numpy as np
@@ -13,16 +12,7 @@ import torch
 from train import build_loaders, evaluation_concentration, sample_metrics
 
 
-DATA_DIR = Path("data")
-RATIO_FILES = {
-    "0.5pct": "0p5pct",
-    "1pct": "1pct",
-    "2pct": "2pct",
-}
-
-
-def dataset_path(data_dir: Path, ratio_label: str) -> Path:
-    return data_dir / f"avbp_structured_dataset_128_sparse_{RATIO_FILES[ratio_label]}.h5"
+from datasets.paths import add_data_options, ratio_paths
 
 
 def format_duration(seconds: float) -> str:
@@ -107,7 +97,7 @@ def tri_predict(points: np.ndarray, values: np.ndarray, grid_xy: np.ndarray, met
     elif method == "cubic":
         interpolator = mtri.CubicTriInterpolator(triangulation, values, kind="min_E")
     else:
-        raise ValueError(f"未知三角插值方法: {method}")
+        raise ValueError(f"Unknown triangulation method: {method}")
     interpolated = interpolator(grid_xy[:, 0], grid_xy[:, 1])
     outside = np.ma.getmaskarray(interpolated)
     pred = np.asarray(interpolated, dtype=np.float32)
@@ -138,7 +128,7 @@ def predict_one(
     elif method in {"linear", "cubic"}:
         pred = tri_predict(points, vals, grid_xy, method)
     else:
-        raise ValueError(f"未知传统基线: {method}")
+        raise ValueError(f"Unknown interpolation method: {method}")
     pred = pred.reshape(height, width)
     if not np.isfinite(pred).all():
         raise FloatingPointError(f"Nonfinite {method} prediction")
@@ -148,9 +138,12 @@ def predict_one(
 
 
 def evaluate_ratio(ratio_label: str, args: argparse.Namespace) -> None:
-    data_root = dataset_path(Path(args.data_dir), ratio_label)
+    data_root = ratio_paths(args, args.ratios)[ratio_label]
     if not data_root.is_file():
-        raise FileNotFoundError(f"数据文件不存在: {data_root}")
+        raise FileNotFoundError(f"Missing input file: {data_root}")
+    ratio_out = Path(args.outdir) / ratio_label
+    if ratio_out.exists() and any(ratio_out.iterdir()):
+        raise FileExistsError(f"Choose a fresh output directory: {ratio_out}")
 
     _, val_loader, test_loader = build_loaders(
         batch_size=1,
@@ -203,9 +196,7 @@ def evaluate_ratio(ratio_label: str, args: argparse.Namespace) -> None:
             for sample_idx, batch in enumerate(loader):
                 if args.max_samples > 0 and sample_idx >= args.max_samples:
                     break
-                conc_seq, obs_pos, val_seq, _wu, _wv, _src_mask, obs_mask = [
-                    item if torch.is_tensor(item) else item for item in batch
-                ]
+                conc_seq, obs_pos, val_seq, _wu, _wv, _src_mask, obs_mask = batch
                 gt = tensor_to_numpy(conc_seq[0, :, 0])
                 coords = tensor_to_numpy(obs_pos[0, obs_mask[0].bool()])
                 values = tensor_to_numpy(val_seq[0, :, obs_mask[0].bool(), 0])
@@ -245,7 +236,6 @@ def evaluate_ratio(ratio_label: str, args: argparse.Namespace) -> None:
             failed = True
             error = repr(exc)
             failed_methods.append(method)
-            (outdir / "FAILED").write_text(traceback.format_exc(), encoding="utf-8")
             print(f"[FAIL] {ratio_label}/{method}/{args.split}: {error}")
 
         row: dict[str, float | int | str] = {
@@ -265,9 +255,6 @@ def evaluate_ratio(ratio_label: str, args: argparse.Namespace) -> None:
             row[f"{key}_mean"] = nanmean_values(values) if metrics else float("nan")
             row[f"{key}_std"] = nanstd_values(values) if metrics else float("nan")
         if not failed:
-            failed_marker = outdir / "FAILED"
-            if failed_marker.exists():
-                failed_marker.unlink()
             torch.save(
                 {
                     "method": method,
@@ -275,7 +262,7 @@ def evaluate_ratio(ratio_label: str, args: argparse.Namespace) -> None:
                     "data_root": str(data_root),
                     "data_partition": loader.dataset.data_partition,
                     "note": "Interpolation settings",
-                    "args": vars(args),
+                    "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
                 },
                 ckpt_dir / f"best_{method}_{ratio_label}.pth",
             )
@@ -285,7 +272,7 @@ def evaluate_ratio(ratio_label: str, args: argparse.Namespace) -> None:
             writer.writeheader()
             writer.writerow(row)
         per_sample_csv = outdir / f"{method}_{args.split}_per_sample_metrics.csv"
-        if per_sample_rows:
+        if not failed and per_sample_rows:
             with open(per_sample_csv, "w", encoding="utf-8", newline="") as stream:
                 writer = csv.DictWriter(stream, fieldnames=list(per_sample_rows[0].keys()))
                 writer.writeheader()
@@ -306,23 +293,25 @@ def evaluate_ratio(ratio_label: str, args: argparse.Namespace) -> None:
         writer.writerows(rows)
     print(f"[Saved] {ratio_label} -> {summary_path}")
     if failed_methods:
-        raise RuntimeError(f"{ratio_label}/{args.split} 传统方法失败: {', '.join(failed_methods)}")
+        raise RuntimeError(f"{ratio_label}/{args.split} failed interpolation methods: {', '.join(failed_methods)}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ratios", nargs="+", default=["0.5pct", "1pct", "2pct"], choices=list(RATIO_FILES))
-    parser.add_argument("--methods", nargs="+", default=["nearest", "linear", "cubic", "idw", "rbf", "gpr"])
-    parser.add_argument("--data-dir", default=str(DATA_DIR))
-    parser.add_argument("--outdir", default="runs_avbp/traditional_smooth_1pct_low")
+    parser.add_argument("--ratios", nargs="+", default=["1pct"])
+    methods = ["nearest", "linear", "cubic", "idw", "rbf", "gpr"]
+    parser.add_argument("--methods", nargs="+", choices=methods, default=methods)
+    parser.add_argument("--data-dir", default="data")
+    add_data_options(parser)
+    parser.add_argument("--outdir", default="runs/interpolation")
     parser.add_argument("--split", default="val", choices=["val", "test"])
     parser.add_argument("--grid-size", type=int, default=128)
-    parser.add_argument("--training-samples", type=int, default=4048)
+    parser.add_argument("--training-samples", type=int, default=0)
     parser.add_argument("--seq-len", type=int, default=8)
     parser.add_argument("--stride", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=0)
-    parser.add_argument("--max-samples", type=int, default=0, help="0 表示评估完整 split；GPR 较慢时可先设小值试跑。")
-    parser.add_argument("--progress-every", type=int, default=10, help="传统评估每隔多少个样本打印一次进度；0 表示不打印。")
+    parser.add_argument("--max-samples", type=int, default=0, help="Maximum samples (0: entire split).")
+    parser.add_argument("--progress-every", type=int, default=10, help="Report progress every N samples (0: disabled).")
     parser.add_argument("--active-threshold", type=float, default=0.005)
     parser.add_argument("--high-threshold", type=float, default=0.02)
     parser.add_argument("--idw-power", type=float, default=1.2)
@@ -332,7 +321,9 @@ def main() -> None:
     parser.add_argument("--gpr-noise", type=float, default=5e-3)
     parser.add_argument("--eps", type=float, default=1e-6)
     args = parser.parse_args()
-
+    if len(set(args.methods)) != len(args.methods):
+        parser.error("Duplicate method names")
+    ratio_paths(args, args.ratios)
     failures: list[str] = []
     for ratio in args.ratios:
         try:
@@ -341,7 +332,7 @@ def main() -> None:
             failures.append(f"{ratio}: {exc}")
             print(f"[RATIO_FAIL] {ratio}/{args.split}: {exc}")
     if failures:
-        raise SystemExit("；".join(failures))
+        raise SystemExit("; ".join(failures))
 
 
 if __name__ == "__main__":

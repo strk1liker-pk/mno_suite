@@ -5,7 +5,7 @@ import torch
 
 from examples.synthetic_demo import run, synthetic_batch
 from experiments.real_sensors import run_real_sensor_field_pipeline as real
-from experiments.simulation import run_mambano_sparse_ratios_smooth as simulation
+from experiments.simulation import run_lift as simulation
 from train import prepare_temporal_inputs
 
 
@@ -17,7 +17,7 @@ def test_cpu_demo():
 
 
 def test_visualization_requires_complete_weights(tmp_path):
-    from visualization.viz_baselines_1pct import load_state
+    from visualization.viz_baselines import load_state
 
     model = torch.nn.Linear(3, 1)
     path = tmp_path / "incomplete.pth"
@@ -50,6 +50,7 @@ def test_simulation_config():
 
 def test_field_readout_config(tmp_path):
     args = real.parse_args([f"@{CONFIG / 'real_sensors.args'}",
+                            "--layout", str(tmp_path / "layout.json"),
                             "--input", "responses.csv", "--outroot", str(tmp_path)])
     assert args.observed_counts == "8,5,3"
     assert args.seq_len == 8 and args.eval_stride == 8

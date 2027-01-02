@@ -4,7 +4,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-from datasets.real_responses import check_cached_run, input_digest, run_parameters
+from datasets.real_responses import fresh_output, load_layout
+
+
+TEMPORAL_MODELS = {"conv_gru", "multiscale_bigru", "lstm", "gru", "transformer", "resnet", "lmo", "recfno"}
+
+
+def validate_runs(layout, counts, models):
+    size = len(load_layout(layout)["sensors"])
+    if not counts or len(set(counts)) != len(counts) or any(not 0 < n < size for n in counts):
+        raise ValueError(f"Provide distinct observed counts in [1, {size - 1}]")
+    if not models or len(set(models)) != len(models) or set(models) - TEMPORAL_MODELS:
+        raise ValueError(f"Expected distinct models from {sorted(TEMPORAL_MODELS)}")
 
 
 def parse_list(text):
@@ -32,7 +43,9 @@ def stream_command(cmd, log_path):
 def read_summary(path):
     with path.open("r", encoding="utf-8-sig", newline="") as f:
         rows = list(csv.DictReader(f))
-    return rows[0] if rows else {}
+    if len(rows) != 1:
+        raise ValueError(f"Expected a single summary row: {path}")
+    return rows[0]
 
 
 def write_all_summary(path, rows):
@@ -50,9 +63,10 @@ def write_all_summary(path, rows):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input", type=Path, required=True)
-    parser.add_argument("--outdir", type=Path, default=Path("runs_zhenshi/real_diffusion_wave/train_holdout"))
-    parser.add_argument("--models", default="ours_lite,lstm,gru,transformer")
+    parser.add_argument("--input", "--data-root", type=Path, required=True)
+    parser.add_argument("--layout", type=Path, required=True)
+    parser.add_argument("--outdir", type=Path, default=Path("runs/real_sensors/temporal_comparison"))
+    parser.add_argument("--models", default="conv_gru,lstm,gru,transformer")
     parser.add_argument("--observed-counts", default="8,5,3")
     parser.add_argument("--seq-len", type=int, default=128)
     parser.add_argument("--stride", type=int, default=32)
@@ -70,16 +84,16 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--mask-seed", type=int, default=0)
     parser.add_argument("--num-workers", type=int, default=0)
-    parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--stop-on-fail", action="store_true")
     args = parser.parse_args()
 
     if not args.input.exists():
-        raise FileNotFoundError(f"输入文件不存在：{args.input}")
+        raise FileNotFoundError(f"Missing input: {args.input}")
 
-    digest = input_digest(args.input)
     models = parse_list(args.models)
     observed_counts = [int(x) for x in parse_list(args.observed_counts)]
+    validate_runs(args.layout, observed_counts, models)
+    fresh_output(args.outdir)
     all_rows = []
     total = len(models) * len(observed_counts)
     current = 0
@@ -89,25 +103,14 @@ def main():
             current += 1
             run_name = f"{model}_obs{observed_count}"
             run_dir = args.outdir / run_name
-            done_file = run_dir / "DONE"
-            failed_file = run_dir / "FAILED"
             summary_file = run_dir / f"summary_{model}_obs{observed_count}_seed{args.seed}.csv"
 
             print(f"\n===== [{current}/{total}] {run_name} =====", flush=True)
-            if done_file.exists() and summary_file.exists() and not args.overwrite:
-                row = read_summary(summary_file)
-                check_cached_run(row, digest, dict(run_parameters(args), mask_seed=args.mask_seed))
-                print(f"跳过已完成实验：{run_name}", flush=True)
-                row["status"] = "skipped_done"
-                all_rows.append(row)
-                continue
-
-            run_dir.mkdir(parents=True, exist_ok=True)
-            if failed_file.exists():
-                failed_file.unlink()
+            log_path = args.outdir / "logs" / f"{run_name}.log"
             cmd = [
                 sys.executable,
-                "experiments/real_sensors/train_real_sensor_holdout.py",
+                "-m", "experiments.real_sensors.train_real_sensor_holdout",
+                "--layout", str(args.layout),
                 "--input", str(args.input),
                 "--outdir", str(run_dir),
                 "--model", model,
@@ -131,24 +134,21 @@ def main():
             if args.device:
                 cmd.extend(["--device", args.device])
 
-            (run_dir / "command.txt").write_text(" ".join(cmd), encoding="utf-8")
-            code = stream_command(cmd, run_dir / "train_subprocess.log")
+            code = stream_command(cmd, log_path)
             if code == 0 and summary_file.exists():
-                done_file.write_text("ok\n", encoding="utf-8")
                 row = read_summary(summary_file)
                 row["status"] = "done"
                 all_rows.append(row)
             else:
-                failed_file.write_text(f"exit_code={code}\n", encoding="utf-8")
                 all_rows.append({
                     "model": model,
                     "observed_count": observed_count,
                     "seed": args.seed,
                     "status": "failed",
                     "exit_code": code,
-                    "log_path": str(run_dir / "train_subprocess.log"),
+                    "log_path": str(log_path),
                 })
-                print(f"实验失败：{run_name}，日志见 {run_dir / 'train_subprocess.log'}", flush=True)
+                print(f"Failed: {run_name}, see {log_path}", flush=True)
                 if args.stop_on_fail:
                     break
         if args.stop_on_fail and all_rows and all_rows[-1].get("status") == "failed":
@@ -157,7 +157,7 @@ def main():
     write_all_summary(args.outdir / "all_summary.csv", all_rows)
     if any(row["status"] == "failed" for row in all_rows):
         raise RuntimeError("Incomplete comparison; check all_summary.csv")
-    print(f"\n全部批量任务结束，汇总文件：{args.outdir / 'all_summary.csv'}", flush=True)
+    print(f"Summary: {args.outdir / 'all_summary.csv'}", flush=True)
 
 
 if __name__ == "__main__":

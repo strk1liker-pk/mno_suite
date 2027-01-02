@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import shlex
 from pathlib import Path
 
 import h5py
@@ -12,11 +11,7 @@ import numpy as np
 import torch
 
 
-def option(command: list[str], name: str, default=None):
-    try:
-        return command[command.index(name) + 1]
-    except (ValueError, IndexError):
-        return default
+from datasets.splits import check_partition, read_partition
 
 
 def json_safe(value):
@@ -38,27 +33,8 @@ def json_safe(value):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--data",
-        type=Path,
-        default=Path(
-            "data/"
-            "avbp_structured_dataset_128_sparse_1pct.h5"
-        ),
-    )
-    parser.add_argument(
-        "--checkpoint",
-        type=Path,
-        default=Path(
-            "runs_avbp/fan_hua_xing/1pct/checkpoints/"
-            "best_mambano_smooth_modified_1pct.pth"
-        ),
-    )
-    parser.add_argument(
-        "--train-command",
-        type=Path,
-        default=Path("runs_avbp/fan_hua_xing/1pct/train_command.txt"),
-    )
+    parser.add_argument("--data-root", "--data", dest="data", type=Path, required=True)
+    parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
 
@@ -101,11 +77,8 @@ def main() -> None:
                 binary[0].any() or binary[-1].any() or binary[:, 0].any() or binary[:, -1].any()
             )
 
-    command = []
-    if args.train_command.is_file():
-        command = shlex.split(args.train_command.read_text(encoding="utf-8").strip())
-
-    checkpoint = torch.load(args.checkpoint, map_location="cpu")
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    check_partition(checkpoint, read_partition(args.data))
     physics_state = checkpoint.get("physics_state", {}) if isinstance(checkpoint, dict) else {}
     report = {
         "data": str(args.data),
@@ -125,27 +98,14 @@ def main() -> None:
         "checkpoint_epoch": checkpoint.get("epoch") if isinstance(checkpoint, dict) else None,
         "physics_state_keys": sorted(physics_state),
         "D_saved_in_physics_state": "D" in physics_state,
-        "training": {
-            "seed": option(command, "--seed", "42 (train.py default if omitted)"),
-            "pde_dx": option(command, "--pde-dx"),
-            "pde_dy": option(command, "--pde-dy"),
-            "pde_dt": option(command, "--pde-dt"),
-            "pde_diffusivity": option(command, "--pde-diffusivity"),
-            "pde_weight": option(command, "--pde-weight"),
-            "pde_warmup": option(command, "--pde-warmup"),
-            "diff_weight": option(command, "--diff-weight"),
-            "diff_start_epoch": option(command, "--diff-start-epoch"),
-            "diff_warmup_epochs": option(command, "--diff-warmup-epochs"),
-            "loss_all_weight": option(command, "--loss-all-weight"),
-            "loss_active_weight": option(command, "--loss-active-weight"),
-            "loss_high_weight": option(command, "--loss-high-weight"),
-        },
+        "training": checkpoint.get("protocol"),
     }
     text = json.dumps(report, ensure_ascii=False, indent=2)
     print(text)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(text + "\n", encoding="utf-8")
+        with args.output.open("x", encoding="utf-8") as stream:
+            stream.write(text + "\n")
 
 
 if __name__ == "__main__":

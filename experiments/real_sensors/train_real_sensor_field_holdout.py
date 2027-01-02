@@ -16,9 +16,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
-from datasets.real_responses import fit_response_scale, normalize_responses
+from datasets.real_responses import (
+    fit_response_scale, fresh_output, load_layout, normalize_responses, sensor_ids, validate_rows,
+)
 from experiments.real_sensors.train_real_sensor_holdout import (
-    SENSORS,
     choose_visible_sensors,
     default_split,
     group_by_experiment,
@@ -32,20 +33,6 @@ from experiments.real_sensors.train_real_sensor_holdout import (
 )
 
 
-# 从“说明.docx”布置示意图读取并规则化得到。坐标原点位于左下角。
-# 顺序严格对应 SENSORS = 1001,1002,1003,1004,1005,1023,1024,1025,1006。
-IDEALIZED_SENSOR_COORDS = [
-    (0.71, 0.53),  # sensor 1 / channel 1001
-    (0.71, 0.39),  # sensor 2 / channel 1002
-    (0.71, 0.23),  # sensor 3 / channel 1003
-    (0.46, 0.70),  # sensor 4 / channel 1004
-    (0.46, 0.56),  # sensor 5 / channel 1005
-    (0.46, 0.43),  # sensor 6 / channel 1023
-    (0.21, 0.89),  # sensor 7 / channel 1024
-    (0.21, 0.76),  # sensor 8 / channel 1025
-    (0.21, 0.62),  # sensor 9 / channel 1006
-]
-IDEALIZED_SOURCE_COORD = (0.89, 0.17)
 PROTOCOL_VERSION = 'field_readout_train_scale'
 
 
@@ -75,7 +62,7 @@ def make_grad_scaler(enabled):
 
 
 def backward_step(loss, optimizer, scaler, parameters, max_norm):
-    """溢出批次不更新参数；降低scale后由调用方重试同一批数据。"""
+    """Retry overflowed batches with a lower loss scale and unchanged parameters."""
     parameters = list(parameters)
     scaler.scale(loss).backward()
     scaler.unscale_(optimizer)
@@ -100,7 +87,7 @@ def seed_all(seed: int) -> None:
 
 def write_csv(path: Path, rows: list[dict]) -> None:
     if not rows:
-        raise ValueError(f"没有内容可写：{path}")
+        raise ValueError(f"No rows for {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     keys: list[str] = []
     for row in rows:
@@ -113,53 +100,37 @@ def write_csv(path: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
-def corrected_wind_channels(row: dict) -> tuple[float, float]:
-    direction = to_float(row["wind_dir_1021_vdc"])
-    speed = to_float(row["wind_speed_1022_vdc"])
-    if "wind_channel_review" in str(row.get("quality_flag", "")):
-        direction, speed = speed, direction
-    return direction, speed
-
-
 def wind_speed_scale(groups: dict, train_experiments: list[str]) -> float:
-    values = [
-        abs(corrected_wind_channels(row)[1])
-        for experiment in train_experiments
-        for row in groups[experiment]
-        if math.isfinite(corrected_wind_channels(row)[1])
-    ]
-    scale = max(values, default=1.0)
+    scale = max(abs(float(row["wind_speed"])) for exp in train_experiments for row in groups[exp])
     return scale if scale > 1.0e-12 else 1.0
 
 
-def wind_voltage_to_uv(direction_vdc: float, speed_vdc: float, speed_scale: float,
-                       direction_span: float) -> tuple[float, float]:
-    # 文档正文给出 0/2.5/5/7.5 V 对应北/东/南/西，因此采用 0-10 V 一周。
-    theta = 2.0 * math.pi * ((direction_vdc % direction_span) / direction_span)
-    speed = speed_vdc / speed_scale
+def wind_to_uv(direction_deg: float, speed: float, speed_scale: float) -> tuple[float, float]:
+    theta = 2.0 * math.pi * ((direction_deg % 360) / 360)
+    speed = speed / speed_scale
     return speed * math.sin(theta), speed * math.cos(theta)
 
 
 class RealSensorFieldWindowDataset(Dataset):
     def __init__(self, groups: dict, experiments: list[str], seq_len: int, stride: int,
                  observed_count: int, mask_seed: int, speed_scale: float,
-                 direction_span: float, wind_convention: str = 'legacy'):
+                 sensors: list[str], wind_convention: str = "image_flow"):
+        self.sensors = sensors
         self.groups = groups
         self.experiments = list(experiments)
         self.seq_len = int(seq_len)
-        self.visible, self.hidden = choose_visible_sensors(observed_count, mask_seed)
+        self.visible, self.hidden = choose_visible_sensors(observed_count, mask_seed, len(sensors))
         self.speed_scale = float(speed_scale)
-        self.direction_span = float(direction_span)
         self.wind_convention = wind_convention
-        if seq_len < 2 or stride < 1 or not 0 < observed_count < len(SENSORS):
-            raise ValueError('要求seq_len>=2、stride>=1且观测数在1到8之间。')
+        if seq_len < 2 or stride < 1:
+            raise ValueError("Expected seq_len >= 2 and stride >= 1")
         self.index: list[tuple[str, int]] = []
         for experiment in self.experiments:
             count = len(groups[experiment])
             for start in range(0, count - self.seq_len + 1, stride):
                 self.index.append((experiment, start))
         if not self.index:
-            raise ValueError("没有可用时间窗口，请检查 --seq-len 与输入数据。")
+            raise ValueError("No windows; check --seq-len and release lengths.")
 
     def __len__(self) -> int:
         return len(self.index)
@@ -171,15 +142,9 @@ class RealSensorFieldWindowDataset(Dataset):
         wind = []
         for row in rows:
             response.append([
-                to_float(row[f"gas_{sensor}_norm"]) for sensor in SENSORS
+                to_float(row[f"gas_{sensor}_norm"]) for sensor in self.sensors
             ])
-            direction_vdc, speed_vdc = corrected_wind_channels(row)
-            wind.append(wind_voltage_to_uv(
-                direction_vdc,
-                speed_vdc,
-                self.speed_scale,
-                self.direction_span,
-            ))
+            wind.append(wind_to_uv(float(row["wind_direction_deg"]), float(row["wind_speed"]), self.speed_scale))
         target = torch.tensor(response, dtype=torch.float32)
         observed_mask = torch.zeros_like(target)
         observed_mask[:, self.visible] = 1.0
@@ -187,26 +152,29 @@ class RealSensorFieldWindowDataset(Dataset):
         heldout_mask = 1.0 - observed_mask
         wind_uv = torch.tensor(wind, dtype=torch.float32)
         if self.wind_convention == 'image_flow':
-            # 东风向西流动；图像y向下，北风向下。因此u取负、v保持正。
+            # Meteorological direction is the origin of the flow; y increases downwards.
             wind_uv[:, 0] *= -1
         if not torch.isfinite(target).all() or not torch.isfinite(wind_uv).all():
-            raise ValueError(f'非有限输入：{experiment}, start={start}')
+            raise ValueError(f'Nonfinite input: {experiment}, start={start}')
         return observed_values, observed_mask, wind_uv, target, heldout_mask, experiment, start
 
 
 class FieldToSensorReadoutModel(nn.Module):
     def __init__(self, model_name: str, grid_size: int, embed_dim: int, depth: int,
                  modes: int, use_checkpoint: bool = True, input_fill: str = 'sparse',
-                 node_features: str = 'legacy_wind'):
+                 node_features: str = "concentration_only", *, sensor_coords):
         super().__init__()
         self.model_name = model_name
         self.grid_size = int(grid_size)
         self.input_fill = input_fill
         self.node_features = node_features
-        coords_cartesian = torch.tensor(IDEALIZED_SENSOR_COORDS, dtype=torch.float32)
-        # 图像张量的 y 从上向下；模型内部坐标采用对应的图像坐标。
+        coords_cartesian = torch.tensor(sensor_coords, dtype=torch.float32)
+        # Cartesian y increases upwards, image y increases downwards.
         coords_model = coords_cartesian.clone()
         coords_model[:, 1] = 1.0 - coords_model[:, 1]
+        cells = torch.round(coords_model * (self.grid_size - 1))
+        if len(cells.unique(dim=0)) != len(cells):
+            raise ValueError("Multiple sensors in one grid cell; increase --grid-size")
         self.register_buffer("coords_cartesian", coords_cartesian)
         self.register_buffer("coords_model", coords_model)
         yy, xx = torch.meshgrid(torch.linspace(0, 1, grid_size), torch.linspace(0, 1, grid_size), indexing='ij')
@@ -252,7 +220,7 @@ class FieldToSensorReadoutModel(nn.Module):
                 modes2=modes,
                 width=embed_dim,
             )
-            # 上游 FNO2d 的第4层硬编码为40个模态；新实验统一使用显式 modes。
+            # Use the requested mode count in all four Fourier layers.
             model.backbone.conv3 = SpectralConv2d(
                 embed_dim, embed_dim, modes, modes
             )
@@ -265,7 +233,7 @@ class FieldToSensorReadoutModel(nn.Module):
                 hidden_dim=embed_dim,
                 depth=depth,
             )
-        raise ValueError(f"未知二维场模型：{model_name}")
+        raise ValueError(f"Unknown field model: {model_name}")
 
     def build_grid(self, observed_values: torch.Tensor, observed_mask: torch.Tensor,
                    wind_uv: torch.Tensor) -> torch.Tensor:
@@ -273,7 +241,7 @@ class FieldToSensorReadoutModel(nn.Module):
         size = self.grid_size
         mask_grid = observed_values.new_zeros(batch, steps, 1, size, size)
         value_grid = observed_values.new_zeros(batch, steps, 1, size, size)
-        # 输入预处理对所有架构相同；隐藏值既不参与插值也不传给节点分支。
+        # Exclude held-out sensors from interpolation and node features.
         observed_values = observed_values.masked_fill(observed_mask < 0.5, 0)
         if self.input_fill == 'idw':
             weights = self.idw_weights[None, None] * observed_mask[:, :, None, :]
@@ -312,8 +280,8 @@ class FieldToSensorReadoutModel(nn.Module):
             obs_pos = self.coords_model.unsqueeze(0).expand(batch, -1, -1)
             obs_mask = observed_mask[:, 0, :] > 0.5
             obs_features = torch.stack(
-                [observed_values, wind_uv[:, :, :1].expand(-1, -1, len(SENSORS)),
-                 wind_uv[:, :, 1:2].expand(-1, -1, len(SENSORS))],
+                [observed_values, wind_uv[:, :, :1].expand_as(observed_values),
+                 wind_uv[:, :, 1:2].expand_as(observed_values)],
                 dim=-1,
             )
             if self.node_features == 'concentration_only':
@@ -355,43 +323,51 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device, return_
     tensors = dict(pred=torch.cat(predictions), true=torch.cat(targets), mask=torch.cat(masks))
     result = metrics(tensors['pred'], tensors['true'], tensors['mask'])
     if not all(math.isfinite(value) for value in result.values()):
-        raise RuntimeError('验证/测试指标出现NaN或Inf。')
+        raise RuntimeError('Nonfinite validation or test metrics.')
     return (result, tensors) if return_predictions else result
 
 
 def train(args: argparse.Namespace) -> dict:
     seed_all(args.seed)
     if args.model in {"lift", "lmo"} and not torch.cuda.is_available():
-        raise RuntimeError(f"{args.model} 依赖CUDA扫描算子，当前CUDA不可用。")
+        raise RuntimeError(f"{args.model} requires CUDA scan operators.")
+    layout = load_layout(args.layout)
+    sensors = sensor_ids(layout)
+    coords = [sensor["xy"] for sensor in layout["sensors"]]
     rows = read_rows(args.input)
+    validate_rows(rows, sensors)
     groups = group_by_experiment(rows)
     train_exps, val_exps, test_exps = default_split(
         sorted(groups), args.test_ratio, args.val_ratio
     )
-    response_scale = fit_response_scale(row for exp in train_exps for row in groups[exp])
-    normalize_responses(rows, response_scale)
+    response_scale = fit_response_scale((row for exp in train_exps for row in groups[exp]), sensors)
+    normalize_responses(rows, response_scale, sensors)
     speed_scale = wind_speed_scale(groups, train_exps)
-    args.outdir.mkdir(parents=True, exist_ok=True)
+    if not args.resume:
+        fresh_output(args.outdir)
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    identity = {k: v for k, v in config.items() if k not in {'outdir', 'resume', 'batch_size', 'progress_every'}}
+    identity = {k: v for k, v in config.items() if k not in {'outdir', 'resume', 'progress_every'}}
     identity.update(protocol=PROTOCOL_VERSION, input_sha256=file_hash(args.input),
                     init_sha256=file_hash(args.init_checkpoint) if args.init_checkpoint else '',
-                    coords=IDEALIZED_SENSOR_COORDS)
+                    layout_sha256=file_hash(args.layout), sensors=sensors, coords=coords)
     signature = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     latest_path = args.outdir / 'latest.pth'
     best_path = args.outdir / 'best.pth'
-    if (args.outdir / 'config.json').exists():
-        previous = json.loads((args.outdir / 'config.json').read_text(encoding='utf-8'))
-        if previous.get('signature') != signature:
-            raise ValueError('此目录已有不同配置或旧协议结果，请使用新的输出目录。')
-        if not args.resume:
-            raise ValueError('此目录已有运行记录；请使用 --resume 或新目录。')
-    (args.outdir / 'config.json').write_text(json.dumps(dict(config, signature=signature, identity=identity), ensure_ascii=False, indent=2), encoding='utf-8')
+    config_path = args.outdir / "config.json"
+    if args.resume:
+        if not latest_path.is_file() or not config_path.is_file():
+            raise ValueError("--resume requires latest.pth and config.json from an interrupted run")
+        previous = json.loads(config_path.read_text(encoding="utf-8"))
+        if previous.get("signature") != signature:
+            raise ValueError("Input, sensor layout or training configuration changed")
+    else:
+        with config_path.open("x", encoding="utf-8") as stream:
+            json.dump(dict(config, signature=signature, identity=identity), stream, indent=2)
 
     def dataset(experiments, stride):
         return RealSensorFieldWindowDataset(
             groups, experiments, args.seq_len, stride, args.observed_count,
-            args.mask_seed, speed_scale, args.wind_direction_voltage_span,
+            args.mask_seed, speed_scale, sensors,
             wind_convention=args.wind_convention,
         )
 
@@ -410,17 +386,17 @@ def train(args: argparse.Namespace) -> dict:
     model = FieldToSensorReadoutModel(
         args.model, args.grid_size, args.embed_dim, args.depth, args.modes,
         use_checkpoint=not args.no_gradient_checkpointing,
-        input_fill=args.input_fill, node_features=args.node_features,
+        input_fill=args.input_fill, node_features=args.node_features, sensor_coords=coords,
     ).to(device)
     if args.init_checkpoint is not None and not (args.resume and latest_path.exists()):
         if args.model != "lift":
-            raise ValueError("--init-checkpoint 目前仅用于LIFT跨数据初始化。")
+            raise ValueError("--init-checkpoint requires the LIFT backbone.")
         if not args.init_checkpoint.is_file():
-            raise FileNotFoundError(f"初始化checkpoint不存在：{args.init_checkpoint}")
+            raise FileNotFoundError(f"Missing initialization checkpoint: {args.init_checkpoint}")
         initial = torch.load(args.init_checkpoint, map_location="cpu", weights_only=False)
         state = initial.get("state_dict", initial.get("model_state", initial))
         if not isinstance(state, dict):
-            raise ValueError(f"无法从checkpoint读取state_dict：{args.init_checkpoint}")
+            raise ValueError(f"Missing state_dict: {args.init_checkpoint}")
         state = {
             (key[7:] if key.startswith("module.") else key): value
             for key, value in state.items()
@@ -431,8 +407,7 @@ def train(args: argparse.Namespace) -> dict:
         model.parameters(), lr=args.lr, weight_decay=args.weight_decay
     )
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=4, min_lr=1e-6)
-    # LIFT/LMO 的 alias-free filtered activation 强制要求 FP32；RecFNO 含复数权重。
-    # 仅普通实值 ResNet 使用 AMP，避免外层 autocast 改写这些模型的输入 dtype。
+    # Filtered activations require FP32; RecFNO uses complex weights.
     amp_enabled = args.amp and device.type == "cuda" and args.model == "resnet"
     if args.amp and device.type == "cuda" and not amp_enabled:
         print(f"[AMP] disabled for {args.model}; using FP32 for operator stability", flush=True)
@@ -446,7 +421,7 @@ def train(args: argparse.Namespace) -> dict:
     if args.resume and latest_path.exists():
         saved = torch.load(latest_path, map_location=device, weights_only=False)
         if saved['signature'] != signature:
-            raise ValueError('续训配置不匹配。')
+            raise ValueError('Resume signature mismatch.')
         model.load_state_dict(saved['model_state'], strict=True)
         optimizer.load_state_dict(saved['optimizer'])
         scheduler.load_state_dict(saved['scheduler'])
@@ -496,14 +471,14 @@ def train(args: argparse.Namespace) -> dict:
                     if args.observed_loss_weight > 0:
                         loss = loss + args.observed_loss_weight * masked_huber(pred, target, observed_mask)
                 if not torch.isfinite(loss):
-                    raise RuntimeError(f'非有限loss: epoch={epoch}, batch={batch_index}')
+                    raise RuntimeError(f'Nonfinite loss: epoch={epoch}, batch={batch_index}')
                 if backward_step(loss, optimizer, scaler, model.parameters(), args.grad_clip):
                     break
                 retry_count += 1
                 amp_retries += 1
                 del pred, loss
                 if retry_count >= 8:
-                    # 当前ResNet没有BN；重试不会重复更新运行均值。FP32仍异常则明确失败。
+                    # This ResNet has no running batch statistics.
                     amp_enabled = False
                     scaler = make_grad_scaler(False)
                     print('[AMP] repeated overflow; switching ResNet to FP32 and retrying same batch', flush=True)
@@ -548,15 +523,17 @@ def train(args: argparse.Namespace) -> dict:
                          torch_rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state_all() if device.type == 'cuda' else []), latest_path)
 
     if not best_path.exists():
-        raise RuntimeError("训练没有产生最佳权重。")
+        raise RuntimeError("No best checkpoint available.")
     best = torch.load(best_path, map_location='cpu', weights_only=False)
+    if best["signature"] != signature or best["epoch"] != best_epoch:
+        raise ValueError("Best checkpoint does not match the selected run and epoch")
     model.load_state_dict(best['model_state'])
     best_epoch = best['epoch']
     del best
     if args.save_predictions:
         test_metrics, test_tensors = evaluate(model, test_loader, device, return_predictions=True)
         atomic_save(dict(test_tensors, signature=signature, input_sha256=identity['input_sha256'],
-                         index=test_ds.index, hidden=test_ds.hidden, sensors=SENSORS), args.outdir / 'test_predictions.pt')
+                         index=test_ds.index, hidden=test_ds.hidden, sensors=sensors), args.outdir / 'test_predictions.pt')
     else:
         test_metrics = evaluate(model, test_loader, device)
     args.outdir.mkdir(parents=True, exist_ok=True)
@@ -567,10 +544,9 @@ def train(args: argparse.Namespace) -> dict:
         "model_state": model.state_dict(),
         "args": {key: str(value) if isinstance(value, Path) else value
                  for key, value in vars(args).items()},
-        "sensors": SENSORS,
-        "sensor_coords_normalized": IDEALIZED_SENSOR_COORDS,
-        "source_coord_normalized": IDEALIZED_SOURCE_COORD,
-        "coordinate_provenance": "idealized_from_说明.docx_layout_figure",
+        "sensors": sensors,
+        "sensor_coords_normalized": coords,
+        "layout_sha256": identity["layout_sha256"],
         "initial_checkpoint": str(args.init_checkpoint) if args.init_checkpoint else "",
         "visible_indices": train_ds.visible,
         "hidden_indices": train_ds.hidden,
@@ -579,7 +555,6 @@ def train(args: argparse.Namespace) -> dict:
         "test_experiments": test_exps,
         "response_scale": response_scale,
         "wind_speed_scale": speed_scale,
-        "wind_channel_correction": "swap_1021_1022_when_quality_flag_contains_wind_channel_review",
         "test_metrics": test_metrics,
         "protocol": PROTOCOL_VERSION, "signature": signature,
         "input_sha256": identity['input_sha256'], "best_epoch": best_epoch,
@@ -598,14 +573,14 @@ def train(args: argparse.Namespace) -> dict:
         "train_windows": len(train_ds),
         "val_windows": len(val_ds),
         "test_windows": len(test_ds),
-        "visible_sensors": "|".join(SENSORS[i] for i in train_ds.visible),
-        "hidden_sensors": "|".join(SENSORS[i] for i in train_ds.hidden),
+        "visible_sensors": "|".join(sensors[i] for i in train_ds.visible),
+        "hidden_sensors": "|".join(sensors[i] for i in train_ds.hidden),
         "test_mae": test_metrics["mae"],
         "test_rmse": test_metrics["rmse"],
         "test_pearson": test_metrics["pearson"],
         "best_val_rmse": best_val,
         "checkpoint": str(checkpoint_path),
-        "coordinate_provenance": payload["coordinate_provenance"],
+        "layout_sha256": identity["layout_sha256"],
         "protocol": PROTOCOL_VERSION, "input_fill": args.input_fill,
         "best_epoch": best_epoch, "batch_size": args.batch_size,
         "input_sha256": identity['input_sha256'], "signature": signature,
@@ -620,12 +595,13 @@ def train(args: argparse.Namespace) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="真实扩散波二维场输出—留出传感器点读出训练入口。"
+        description="Evaluate field reconstruction at held-out sensors."
     )
-    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--input", "--data-root", type=Path, required=True)
+    parser.add_argument("--layout", type=Path, required=True)
     parser.add_argument("--outdir", type=Path, required=True)
     parser.add_argument("--model", choices=["lift", "lmo", "recfno", "resnet"], required=True)
-    parser.add_argument("--observed-count", type=int, choices=[3, 5, 8], required=True)
+    parser.add_argument("--observed-count", type=int, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--mask-seed", type=int, default=0)
     parser.add_argument("--grid-size", type=int, default=128)
@@ -645,7 +621,6 @@ def main() -> None:
     parser.add_argument("--early-stop-start-epoch", type=int, default=20)
     parser.add_argument("--early-stop-patience", type=int, default=15)
     parser.add_argument("--grad-clip", type=float, default=1.0)
-    parser.add_argument("--wind-direction-voltage-span", type=float, default=10.0)
     parser.add_argument("--test-ratio", type=float, default=0.2)
     parser.add_argument("--val-ratio", type=float, default=0.1)
     parser.add_argument("--num-workers", type=int, default=0)
@@ -654,18 +629,18 @@ def main() -> None:
     parser.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--no-gradient-checkpointing", action="store_true")
     parser.add_argument('--input-fill', choices=['sparse', 'idw'], default='idw')
-    parser.add_argument('--node-features', choices=['legacy_wind', 'concentration_only'], default='concentration_only')
-    parser.add_argument('--wind-convention', choices=['legacy', 'image_flow'], default='image_flow')
+    parser.add_argument('--node-features', choices=['with_wind', 'concentration_only'], default='concentration_only')
+    parser.add_argument('--wind-convention', choices=['direction_components', 'image_flow'], default='image_flow')
     parser.add_argument('--save-predictions', action='store_true')
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--progress-every', type=int, default=25)
     args = parser.parse_args()
     if not args.input.is_file():
-        raise FileNotFoundError(f"输入CSV不存在：{args.input}")
+        raise FileNotFoundError(f"Missing input CSV: {args.input}")
     if args.grid_size % 8 != 0:
-        raise ValueError("--grid-size 必须能被8整除。")
+        raise ValueError("--grid-size must be divisible by 8.")
     if min(args.epochs, args.batch_size, args.progress_every, args.early_stop_patience) < 1:
-        raise ValueError('epochs/batch-size/progress-every/patience必须为正数。')
+        raise ValueError('epochs, batch size, progress interval and patience must be positive.')
     train(args)
 
 

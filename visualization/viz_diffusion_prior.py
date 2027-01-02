@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import argparse
 from pathlib import Path
 
@@ -7,32 +9,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-from diffusers import DDPMScheduler, UNet2DModel
-
+from models.diffusion_prior import load_prior
 from train import build_loaders, seed_all
-
-
-def build_diffusion_model(grid_size: int, seq_len: int, device: torch.device) -> UNet2DModel:
-    model = UNet2DModel(
-        sample_size=grid_size,
-        in_channels=seq_len,
-        out_channels=seq_len,
-        layers_per_block=2,
-        block_out_channels=(64, 128, 256, 512),
-        down_block_types=("DownBlock2D", "DownBlock2D", "AttnDownBlock2D", "AttnDownBlock2D"),
-        up_block_types=("AttnUpBlock2D", "AttnUpBlock2D", "UpBlock2D", "UpBlock2D"),
-    ).to(device)
-    return model
-
-
-def load_checkpoint(model: torch.nn.Module, ckpt_path: str, device: torch.device) -> None:
-    ckpt_file = Path(ckpt_path)
-    if not ckpt_file.exists():
-        raise FileNotFoundError(f"找不到 diffusion checkpoint: {ckpt_file}")
-
-    state = torch.load(str(ckpt_file), map_location=device)
-    state_dict = state.get("state_dict", state) if isinstance(state, dict) else state
-    model.load_state_dict(state_dict, strict=True)
+from visualization._inputs import check_outputs, frame_indices, input_file
 
 
 def normalize_to_diffusion(clean: torch.Tensor) -> torch.Tensor:
@@ -46,8 +25,8 @@ def denormalize_from_diffusion(x: torch.Tensor) -> torch.Tensor:
 
 @torch.no_grad()
 def predict_x0(
-    model: UNet2DModel,
-    scheduler: DDPMScheduler,
+    model: torch.nn.Module,
+    scheduler,
     clean_norm: torch.Tensor,
     timestep: int,
     generator: torch.Generator,
@@ -89,7 +68,7 @@ def take_batch(loader, batch_index: int):
     for idx, batch in enumerate(loader):
         if idx == batch_index:
             return batch
-    raise RuntimeError(f"loader 里没有 batch_index={batch_index}")
+    raise IndexError(f"Batch index {batch_index} is outside the selected split")
 
 
 def compute_metrics(pred: np.ndarray, gt: np.ndarray) -> tuple[float, float]:
@@ -218,6 +197,7 @@ def plot_denoise_grid(
 
     png = outdir / f"{sample_name}.png"
     pdf = outdir / f"{sample_name}.pdf"
+    check_outputs(png, pdf)
     fig.savefig(png, dpi=220)
     fig.savefig(pdf)
     plt.close(fig)
@@ -226,18 +206,18 @@ def plot_denoise_grid(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ckpt", type=str, default="diffusion_checkpoints/best_diffusion_prior.pth")
+    parser.add_argument("--ckpt", "--checkpoint", required=True)
     parser.add_argument(
         "--data-root",
         type=str,
-        default="data/avbp_structured_dataset_128_expanded.h5",
+        default="data/sample_1pct.h5",
     )
-    parser.add_argument("--outdir", type=str, default="viz_diffusion_prior")
+    parser.add_argument("--outdir", type=str, default="runs/visualization/prior")
     parser.add_argument("--split", type=str, default="val", choices=["train", "val", "test"])
     parser.add_argument("--grid-size", type=int, default=128)
-    parser.add_argument("--seq_len", type=int, default=8)
+    parser.add_argument("--seq-len", "--seq_len", type=int, default=8)
     parser.add_argument("--stride", type=int, default=1)
-    parser.add_argument("--training-samples", type=int, default=4048)
+    parser.add_argument("--training-samples", type=int, default=0)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--batch-index", type=int, default=0)
@@ -252,23 +232,21 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[Device] {device}")
 
-    model = build_diffusion_model(args.grid_size, args.seq_len, device)
-    load_checkpoint(model, args.ckpt, device)
-    model.eval()
-
-    scheduler = DDPMScheduler(num_train_timesteps=1000, beta_schedule="squaredcos_cap_v2")
-    scheduler.alphas_cumprod = scheduler.alphas_cumprod.to(device)
-
+    args.data_root = str(input_file(args.data_root))
+    ckpt = input_file(args.ckpt)
+    if args.sample_count < 1 or args.batch_index < 0:
+        parser.error("Expected positive sample-count and non-negative batch-index")
+    if any(t < 0 or t >= 1000 for t in args.timesteps):
+        parser.error("Diffusion timesteps must be in [0, 999]")
+    frames = frame_indices(args.frames, args.seq_len)
     loader = make_dataloader(args)
+    model, scheduler = load_prior(ckpt, loader.dataset, args.grid_size, args.seq_len, device)
     batch = take_batch(loader, args.batch_index)
     conc_seq = batch[0].float().to(device)
     clean = conc_seq[:, :, 0, :, :]
     clean_norm = normalize_to_diffusion(clean)
 
     sample_count = min(args.sample_count, clean.shape[0])
-    frames = [idx for idx in args.frames if 0 <= idx < args.seq_len]
-    if not frames:
-        raise ValueError("frames 为空，请指定 0 到 seq_len-1 之间的帧。")
 
     outdir = Path(args.outdir)
     generator = torch.Generator(device=device)
@@ -305,7 +283,7 @@ def main() -> None:
             conc_vmax=conc_vmax,
         )
 
-    print(f"[Done] 输出目录: {outdir.resolve()}")
+    print(f"[Done] {outdir.resolve()}")
 
 
 if __name__ == "__main__":

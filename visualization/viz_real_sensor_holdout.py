@@ -9,10 +9,10 @@ from matplotlib.ticker import MaxNLocator
 import torch
 from torch.utils.data import DataLoader
 
-from datasets.real_responses import input_digest, normalize_responses
+from datasets.real_responses import fresh_output, input_digest, normalize_responses, validate_rows
 from experiments.real_sensors.train_real_sensor_holdout import (
     RealSensorWindowDataset,
-    SENSORS,
+    default_split,
     SensorTemporalModel,
     collect_predictions,
     group_by_experiment,
@@ -21,12 +21,12 @@ from experiments.real_sensors.train_real_sensor_holdout import (
 
 
 MODEL_ORDER = [
-    "ours_lite", "ours_lite_v2", "lstm", "gru", "transformer",
+    "conv_gru", "multiscale_bigru", "lstm", "gru", "transformer",
     "resnet", "lmo", "recfno",
 ]
 MODEL_LABELS = {
-    "ours_lite": "Ours",
-    "ours_lite_v2": "Ours-v2",
+    "conv_gru": "Conv-GRU",
+    "multiscale_bigru": "Multiscale BiGRU",
     "lstm": "LSTM",
     "gru": "GRU",
     "transformer": "Transformer",
@@ -34,14 +34,6 @@ MODEL_LABELS = {
     "lmo": "LMO (temporal)",
     "recfno": "RecFNO (temporal)",
 }
-
-DEFAULT_INPUT_CSV = (
-    Path(__file__).resolve().parents[1]
-    / "outputs"
-    / "real_diffusion_wave"
-    / "diffusion_wave_processed_wide.csv"
-)
-
 
 def tensor_to_list(value):
     return value.detach().cpu().flatten().tolist()
@@ -79,7 +71,7 @@ def curve_ylim_from_values(values, mode, fixed_min, fixed_max, pad_ratio, min_sp
         return None
     if mode == "fixed":
         if fixed_min >= fixed_max:
-            raise ValueError("--curve-ymin 必须小于 --curve-ymax")
+            raise ValueError("--curve-ymin must be less than --curve-ymax")
         return fixed_min, fixed_max
 
     lo, hi = finite_min_max(values)
@@ -130,7 +122,7 @@ def load_checkpoint(run_root, model, observed_count, seed, device, run_dir=None,
     else:
         ckpt_path = run_root / f"{model}_obs{observed_count}" / f"best_{model}_obs{observed_count}_seed{seed}.pth"
     if not ckpt_path.exists():
-        raise FileNotFoundError(f"找不到 checkpoint：{ckpt_path}")
+        raise FileNotFoundError(f"Missing checkpoint: {ckpt_path}")
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
     ckpt_args = ckpt.get("args", {})
     expected = {
@@ -139,7 +131,7 @@ def load_checkpoint(run_root, model, observed_count, seed, device, run_dir=None,
         "seed": seed,
     }
     for key, expected_value in expected.items():
-        if key in ckpt_args and ckpt_args[key] != expected_value:
+        if ckpt_args.get(key) != expected_value:
             raise ValueError(
                 f"Checkpoint metadata mismatch for {key}: "
                 f"expected {expected_value!r}, got {ckpt_args[key]!r} ({ckpt_path})."
@@ -150,172 +142,9 @@ def load_checkpoint(run_root, model, observed_count, seed, device, run_dir=None,
                 f"Checkpoint mask_seed mismatch: expected {mask_seed}, "
                 f"got {ckpt_args['mask_seed']} ({ckpt_path})."
             )
-    if "sensors" in ckpt and list(ckpt["sensors"]) != list(SENSORS):
-        raise ValueError(f"Checkpoint sensor order does not match the current code: {ckpt_path}")
+    if not 0 < observed_count < len(ckpt["sensors"]):
+        raise ValueError(f"Invalid sensor count: {ckpt_path}")
     return ckpt_path, ckpt
-
-
-def resolve_input_csv(
-    requested_path, run_root, model, observed_count, seed,
-    run_dir=None, mask_seed=None,
-):
-    requested_path = requested_path.expanduser()
-    if requested_path.is_file():
-        resolved = requested_path.resolve()
-        print(f"[Input] {resolved}", flush=True)
-        return resolved
-
-    print(f"[Input] requested path does not exist: {requested_path}", flush=True)
-    ckpt_path, ckpt = load_checkpoint(
-        run_root=run_root,
-        model=model,
-        observed_count=observed_count,
-        seed=seed,
-        device=torch.device("cpu"),
-        run_dir=run_dir,
-        mask_seed=mask_seed,
-    )
-    stored_input = ckpt.get("args", {}).get("input")
-    filename = requested_path.name or "diffusion_wave_processed_wide.csv"
-    candidates = []
-    repo_dir = Path(__file__).resolve().parents[1]
-
-    def add_candidate(path):
-        if path is None:
-            return
-        path = Path(path).expanduser()
-        if path not in candidates:
-            candidates.append(path)
-
-    if stored_input:
-        stored_path = Path(stored_input).expanduser()
-        stored_candidates = [stored_path]
-        if not stored_path.is_absolute():
-            stored_candidates.extend([
-                Path.cwd() / stored_path,
-                repo_dir / stored_path,
-                run_root.parent / stored_path,
-            ])
-        stored_existing = []
-        for stored_candidate in stored_candidates:
-            if stored_candidate.is_file():
-                resolved = stored_candidate.resolve()
-                if resolved not in stored_existing:
-                    stored_existing.append(resolved)
-        if len(stored_existing) == 1:
-            print(
-                f"[Input] recovered from checkpoint metadata: {stored_existing[0]}",
-                flush=True,
-            )
-            return stored_existing[0]
-        if len(stored_existing) > 1:
-            formatted = "\n".join(f"  - {path}" for path in stored_existing)
-            raise FileNotFoundError(
-                "Checkpoint input metadata resolves to multiple files; pass the "
-                f"intended one explicitly:\n{formatted}"
-            )
-
-    add_candidate(Path.cwd() / filename)
-    add_candidate(Path.cwd() / "outputs" / "real_diffusion_wave" / filename)
-    add_candidate(Path.cwd() / "runs_zhenshi" / "real_diffusion_wave" / filename)
-    add_candidate(repo_dir / "outputs" / "real_diffusion_wave" / filename)
-    add_candidate(repo_dir / "runs_zhenshi" / "real_diffusion_wave" / filename)
-    add_candidate(run_root.parent / filename)
-    add_candidate(run_root.parent.parent / filename)
-    add_candidate(
-        Path("data/real_diffusion_wave") / filename
-    )
-    add_candidate(Path("outputs/real_diffusion_wave") / filename)
-    add_candidate(Path("outputs/real_diffusion_wave") / filename)
-
-    existing = []
-    for candidate in candidates:
-        if candidate.is_file():
-            resolved = candidate.resolve()
-            if resolved not in existing:
-                existing.append(resolved)
-
-    if len(existing) == 1:
-        print(
-            f"[Input] recovered from checkpoint/candidate path: {existing[0]}",
-            flush=True,
-        )
-        return existing[0]
-    if len(existing) > 1:
-        formatted = "\n".join(f"  - {path}" for path in existing)
-        raise FileNotFoundError(
-            "Multiple input CSV files were found; pass the intended one explicitly:\n"
-            f"{formatted}"
-        )
-
-    checked = "\n".join(f"  - {path}" for path in candidates)
-    raise FileNotFoundError(
-        "Cannot locate diffusion_wave_processed_wide.csv.\n"
-        f"Checkpoint inspected: {ckpt_path}\n"
-        f"Checkpoint input metadata: {stored_input!r}\n"
-        "Checked paths:\n"
-        f"{checked}\n"
-        "Locate it with:\n"
-        "find outputs -type f "
-        "-name diffusion_wave_processed_wide.csv -print 2>/dev/null"
-    )
-
-
-def validate_input_csv(input_csv):
-    required_numeric = [
-        "time_sec",
-        "wind_dir_1021_vdc",
-        "wind_speed_1022_vdc",
-        *[f"gas_{sensor}_rel" for sensor in SENSORS],
-    ]
-    required_fields = {"experiment_id", *required_numeric}
-    experiments = set()
-    row_count = 0
-
-    with input_csv.open("r", encoding="utf-8-sig", newline="") as file:
-        reader = csv.DictReader(file)
-        fieldnames = set(reader.fieldnames or [])
-        missing = sorted(required_fields - fieldnames)
-        if missing:
-            raise ValueError(
-                f"Input CSV is missing required fields {missing}: {input_csv}"
-            )
-        for line_number, row in enumerate(reader, start=2):
-            experiment_id = (row.get("experiment_id") or "").strip()
-            if not experiment_id:
-                raise ValueError(
-                    f"Input CSV has an empty experiment_id at line {line_number}: "
-                    f"{input_csv}"
-                )
-            experiments.add(experiment_id)
-            for field in required_numeric:
-                try:
-                    value = float(row[field])
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        f"Input CSV has an invalid {field!r} value at line "
-                        f"{line_number}: {row.get(field)!r}"
-                    ) from exc
-                if not math.isfinite(value):
-                    raise ValueError(
-                        f"Input CSV has a non-finite {field!r} value at line "
-                        f"{line_number}: {value!r}"
-                    )
-            row_count += 1
-
-    if row_count == 0:
-        raise ValueError(f"Input CSV contains no data rows: {input_csv}")
-    sha256 = input_digest(input_csv)
-    print(
-        f"[Preflight] data rows={row_count} experiments={len(experiments)} "
-        f"sha256={sha256[:12]}... fields=ok | {input_csv}",
-        flush=True,
-    )
-    return {
-        "row_count": row_count,
-        "experiments": sorted(experiments),
-        "sha256": sha256,
-    }
 
 
 def preflight_checkpoints(
@@ -354,7 +183,7 @@ def preflight_checkpoints(
                 f"Checkpoint obs{observed_count} contains {len(visible)} visible "
                 f"sensors: {ckpt_path}"
             )
-        if sorted(visible + hidden) != list(range(len(SENSORS))):
+        if sorted(visible + hidden) != list(range(len(ckpt["sensors"]))):
             raise ValueError(
                 f"Checkpoint obs{observed_count} has an invalid sensor partition: "
                 f"visible={visible}, hidden={hidden}"
@@ -486,12 +315,9 @@ def select_sample_index(pred, true, mask, sample_index, outdir, prefix):
 
 
 def plot_summary(summary_csv, outdir):
-    if not summary_csv.exists():
-        print(f"Skip summary plot, file not found: {summary_csv}")
-        return
-    rows = [row for row in read_csv(summary_csv) if row.get("status") in {"done", "skipped_done", ""}]
-    if not rows:
-        raise ValueError(f"汇总表没有可画的完成记录：{summary_csv}")
+    rows = read_csv(summary_csv)
+    if not rows or any(row.get("status", "done") != "done" for row in rows):
+        raise ValueError(f"Incomplete summary: {summary_csv}")
     outdir.mkdir(parents=True, exist_ok=True)
 
     observed_counts = sorted({int(row["observed_count"]) for row in rows}, reverse=True)
@@ -539,8 +365,14 @@ def build_test_loader(input_csv, ckpt, seq_len, batch_size):
     if ckpt.get("input_sha256") != input_digest(input_csv):
         raise ValueError("Response CSV does not match the checkpoint")
     rows = read_rows(input_csv)
-    normalize_responses(rows, ckpt["response_scale"])
+    validate_rows(rows, ckpt["sensors"])
+    normalize_responses(rows, ckpt["response_scale"], ckpt["sensors"])
     groups = group_by_experiment(rows)
+    args = ckpt["args"]
+    split = default_split(groups, args["test_ratio"], args["val_ratio"])
+    for part, releases in zip(("train", "val", "test"), split):
+        if releases != ckpt[part + "_experiments"]:
+            raise ValueError(f"Release partition mismatch: {part}")
     test_experiments = ckpt["test_experiments"]
     visible = ckpt["visible_indices"]
     observed_count = len(visible)
@@ -553,10 +385,10 @@ def build_test_loader(input_csv, ckpt, seq_len, batch_size):
         stride=eval_stride,
         observed_count=observed_count,
         mask_seed=int(ckpt["args"].get("mask_seed", 0)),
-        wind_stats=wind_stats,
+        wind_stats=wind_stats, sensors=ckpt["sensors"],
     )
-    dataset.visible = ckpt["visible_indices"]
-    dataset.hidden = ckpt["hidden_indices"]
+    if dataset.visible != visible or dataset.hidden != ckpt["hidden_indices"]:
+        raise ValueError("Sensor mask does not match checkpoint")
     return DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=0), dataset
 
 
@@ -577,7 +409,7 @@ def plot_prediction_curves(
 
     loader, dataset = build_test_loader(input_csv, ckpt, seq_len, batch_size=64)
     model = SensorTemporalModel(
-        model_name,
+        model_name, input_dim=2 * len(dataset.sensors) + 2, output_dim=len(dataset.sensors),
         hidden_dim=hidden_dim,
         num_layers=num_layers,
         dropout=dropout,
@@ -610,7 +442,7 @@ def plot_prediction_curves(
     if n == 1:
         axes = [axes]
     for ax, sensor_idx in zip(axes, hidden):
-        sensor = SENSORS[sensor_idx]
+        sensor = dataset.sensors[sensor_idx]
         y_true = tensor_to_list(true[sample_index, :, sensor_idx])
         y_pred = tensor_to_list(pred[sample_index, :, sensor_idx])
         ax.plot(time, y_true, label="Measured", linewidth=2.0)
@@ -638,7 +470,7 @@ def plot_prediction_curves(
         values_pred = tensor_to_list(pred[sample_index][sample_mask])
         scatter_name = f"scatter_{model_name}_obs{observed_count}_sample{sample_index}.png"
     else:
-        raise ValueError(f"未知 scatter_scope：{scatter_scope}")
+        raise ValueError(f"Unknown scatter_scope: {scatter_scope}")
     fig, ax = plt.subplots(figsize=(5.2, 5.2), constrained_layout=True)
     ax.scatter(values_true, values_pred, s=4, alpha=0.25)
     lo, hi = finite_min_max(values_true, values_pred)
@@ -666,10 +498,8 @@ def parse_observed_counts(text):
         if not item:
             continue
         value = int(item)
-        if value <= 0 or value >= len(SENSORS):
-            raise ValueError(
-                f"observed count must be between 1 and {len(SENSORS) - 1}, got {value}."
-            )
+        if value <= 0:
+            raise ValueError("Observed sensor counts must be positive")
         if value not in counts:
             counts.append(value)
     if not counts:
@@ -677,12 +507,16 @@ def parse_observed_counts(text):
     return counts
 
 
+def sensor_names(result):
+    return getattr(result["dataset"], "sensors", [str(i) for i in range(result["true"].shape[-1])])
+
+
 def first_hidden_sensor(result, sample_index):
     if not result["hidden_indices"]:
         raise ValueError("The checkpoint does not contain any hidden sensor.")
     idx = int(min(result["hidden_indices"]))
     diff = result["pred"][sample_index, :, idx] - result["true"][sample_index, :, idx]
-    return {"sensor_index": idx, "sensor": SENSORS[idx], "rmse": diff.square().mean().sqrt().item()}
+    return {"sensor_index": idx, "sensor": sensor_names(result)[idx], "rmse": diff.square().mean().sqrt().item()}
 
 
 def plot_holdout_configuration_comparison(
@@ -719,16 +553,17 @@ def plot_holdout_configuration_comparison(
             run_dir=run_dir,
             mask_seed=mask_seed,
         )
+        sensors = sensor_names(result)
         hidden_count = len(result["hidden_indices"])
         if len(result["visible_indices"]) != observed_count:
             raise ValueError(
                 f"Checkpoint obs{observed_count} contains "
                 f"{len(result['visible_indices'])} visible sensors."
             )
-        if observed_count + hidden_count != len(SENSORS):
+        if observed_count + hidden_count != len(sensors):
             raise ValueError(
                 f"Checkpoint obs{observed_count} has an invalid sensor split: "
-                f"visible={observed_count}, hidden={hidden_count}, total={len(SENSORS)}."
+                f"visible={observed_count}, hidden={hidden_count}, total={len(sensors)}."
             )
         loaded.append({
             "label": f"{observed_count}+{hidden_count}",
@@ -742,9 +577,7 @@ def plot_holdout_configuration_comparison(
         result = item["result"]
         if list(result["test_experiments"]) != list(first_result["test_experiments"]):
             raise ValueError("The holdout checkpoints use different test experiments.")
-        if list(result["checkpoint_args"].get("sensors", SENSORS)) != list(
-            first_result["checkpoint_args"].get("sensors", SENSORS)
-        ):
+        if sensor_names(result) != sensor_names(first_result) or result.get("layout_sha256") != first_result.get("layout_sha256"):
             raise ValueError("The holdout checkpoints use different sensor orders.")
     checkpoint_mask_seeds = {
         int(item["result"]["checkpoint_args"].get("mask_seed", 0)) for item in loaded
@@ -800,7 +633,7 @@ def plot_holdout_configuration_comparison(
             picked_index = index_by_key[selected_key]
             if target_sensor_index not in result["hidden_indices"]:
                 raise ValueError(
-                    f"Sensor {SENSORS[target_sensor_index]} is not hidden in {item['label']}."
+                    f"Sensor {sensors[target_sensor_index]} is not hidden in {item['label']}."
                 )
             sensor_diff = (
                 result["pred"][picked_index, :, target_sensor_index]
@@ -811,7 +644,7 @@ def plot_holdout_configuration_comparison(
                 "sample_index": picked_index,
                 "sensor": {
                     "sensor_index": target_sensor_index,
-                    "sensor": SENSORS[target_sensor_index],
+                    "sensor": sensors[target_sensor_index],
                     "rmse": torch.sqrt(torch.mean(sensor_diff * sensor_diff)).item(),
                 },
             })
@@ -873,8 +706,8 @@ def plot_holdout_configuration_comparison(
             "checkpoint_mask_seed": ckpt_args.get("mask_seed", ""),
             "checkpoint_seq_len": ckpt_args.get("seq_len", ""),
             "checkpoint_eval_stride": ckpt_args.get("eval_stride", ckpt_args.get("seq_len", "")),
-            "visible_sensors": ",".join(SENSORS[idx] for idx in result["visible_indices"]),
-            "hidden_sensors": ",".join(SENSORS[idx] for idx in result["hidden_indices"]),
+            "visible_sensors": ",".join(sensors[idx] for idx in result["visible_indices"]),
+            "hidden_sensors": ",".join(sensors[idx] for idx in result["hidden_indices"]),
         })
         print(
             f"[Combination] {item['label']}: sample={picked_index}, "
@@ -914,7 +747,7 @@ def plot_holdout_configuration_comparison(
                 result["pred"][selection], result["true"][selection], result["mask"][selection]
             )
             if not rows:
-                raise ValueError(f"No held-out readings for {SENSORS[sensor_idx]} at window {picked_index}")
+                raise ValueError(f"No held-out readings for {sensors[sensor_idx]} at window {picked_index}")
             chosen_pairs.append((int(sensor_idx), dict(rows[0], sample_index=picked_index)))
 
             measured = tensor_to_list(result["true"][:, :, sensor_idx])
@@ -937,7 +770,7 @@ def plot_holdout_configuration_comparison(
             )
             example = {
                 "sensor_index": int(sensor_idx),
-                "sensor": SENSORS[sensor_idx],
+                "sensor": sensors[sensor_idx],
                 "sample_index": int(picked_index),
                 "experiment": experiment,
                 "window_start": window_start,
@@ -953,7 +786,7 @@ def plot_holdout_configuration_comparison(
                 "configuration": item["label"],
                 "observed_count": item["observed_count"],
                 "hidden_count": item["hidden_count"],
-                "sensor": SENSORS[sensor_idx],
+                "sensor": sensors[sensor_idx],
                 "example_rank": example_rank,
                 "selection_scope": sample_alignment,
                 "sample_index": picked_index,
@@ -1005,17 +838,11 @@ def plot_holdout_configuration_comparison(
     scatter_pad = max(scatter_span * 0.05, 1.0e-3)
     scatter_limits = (scatter_lo - scatter_pad, scatter_hi + scatter_pad)
 
-    curve_fig = plt.figure(figsize=(7.16, 3.55), facecolor="white")
-    curve_grid = curve_fig.add_gridspec(
-        2,
-        12,
-        left=0.075,
-        right=0.995,
-        bottom=0.18,
-        top=0.95,
-        hspace=0.48,
-        wspace=0.24,
-    )
+    nrows = len(configurations)
+    ncols = max(len(item["curve_examples"]) for item in configurations)
+    curve_fig = plt.figure(figsize=(max(6, ncols * 1.5), 1.9 * nrows + .75), facecolor="white")
+    curve_grid = curve_fig.add_gridspec(nrows, ncols, left=.09, right=.98, bottom=.65 / curve_fig.get_figheight(),
+                                       top=1 - .5 / curve_fig.get_figheight(), hspace=.85, wspace=.24)
     style_handles = [
         Line2D([0], [0], color="#1F77B4", linewidth=1.15, linestyle="-", label="Measured"),
         Line2D([0], [0], color="#F28E2B", linewidth=1.15, linestyle="--", label="Reconstructed"),
@@ -1040,22 +867,7 @@ def plot_holdout_configuration_comparison(
         examples = item["curve_examples"]
         row_axes = []
         for panel_index, example in enumerate(examples):
-            if row_index == 0:
-                # Center one standard-width panel within the first two slots.
-                col_start = 1
-                col_stop = 3
-                grid_row = 0
-            elif row_index == 1:
-                col_start = 4 + 2 * panel_index
-                col_stop = col_start + 2
-                grid_row = 0
-            else:
-                col_start = 2 * panel_index
-                col_stop = col_start + 2
-                grid_row = 1
-            ax = curve_fig.add_subplot(
-                curve_grid[grid_row, col_start:col_stop]
-            )
+            ax = curve_fig.add_subplot(curve_grid[row_index, panel_index])
             row_axes.append(ax)
             time = list(range(len(example["measured"])))
             ax.plot(
@@ -1089,7 +901,6 @@ def plot_holdout_configuration_comparison(
             ax.tick_params(axis="x", width=0.55, length=2.5)
             ax.set_facecolor("white")
             ax.set_box_aspect(0.82)
-            ax.set_anchor("S" if grid_row == 0 else "N")
             ax.grid(True, color="#D9D9D9", linewidth=0.45, alpha=0.75)
             ax.set_axisbelow(True)
             for spine in ax.spines.values():
@@ -1097,30 +908,27 @@ def plot_holdout_configuration_comparison(
                 spine.set_linewidth(0.55)
         curve_row_axes.append(row_axes)
     curve_fig.canvas.draw()
-    group_titles = [
-        "(a) 8 observed, 1 held out",
-        "(b) 5 observed, 4 held out",
-        "(c) 3 observed, 6 held out",
-    ]
+    group_titles = [f"{item['observed_count']} observed, {item['hidden_count']} held out"
+                    for item in configurations]
     for row_index, (item, row_axes) in enumerate(zip(configurations, curve_row_axes)):
         row_top = max(ax.get_position().y1 for ax in row_axes)
         group_left = min(ax.get_position().x0 for ax in row_axes)
         group_right = max(ax.get_position().x1 for ax in row_axes)
         curve_fig.text(
             (group_left + group_right) / 2.0,
-            row_top + (0.047 if row_index == 2 else 0.044),
+            row_top + .27 / curve_fig.get_figheight(),
             group_titles[row_index],
             ha="center",
             va="bottom",
             fontsize=7.5,
             fontweight="normal",
         )
-    curve_fig.supxlabel("Time index", y=0.155, fontsize=7.5)
+    curve_fig.supxlabel("Time index", y=.2 / curve_fig.get_figheight(), fontsize=7.5)
     curve_fig.supylabel("Normalized response", x=0.012, fontsize=7.5)
     curve_fig.legend(
         handles=style_handles,
         loc="lower center",
-        bbox_to_anchor=(0.5, 0.085),
+        bbox_to_anchor=(0.5, 0.0),
         ncol=2,
         frameon=False,
         handlelength=2.8,
@@ -1252,7 +1060,7 @@ def load_model_predictions(input_csv, run_root, model_name, observed_count, seed
         flush=True,
     )
     model = SensorTemporalModel(
-        model_name,
+        model_name, input_dim=2 * len(dataset.sensors) + 2, output_dim=len(dataset.sensors),
         hidden_dim=hidden_dim,
         num_layers=num_layers,
         dropout=dropout,
@@ -1274,7 +1082,7 @@ def load_model_predictions(input_csv, run_root, model_name, observed_count, seed
         "test_experiments": ckpt["test_experiments"],
         "dataset": dataset,
         "checkpoint_path": ckpt_path,
-        "checkpoint_args": args,
+        "checkpoint_args": args, "layout_sha256": ckpt["layout_sha256"],
     }
 
 
@@ -1286,16 +1094,10 @@ def plot_model_comparison(
     scatter_scope="all",
 ):
     outdir.mkdir(parents=True, exist_ok=True)
-    results = []
-    for model in models:
-        try:
-            results.append(load_model_predictions(input_csv, run_root, model, observed_count, seed, device, run_dir=run_dir, mask_seed=mask_seed))
-        except FileNotFoundError as exc:
-            print(f"Skip missing model {model}: {exc}")
-
+    results = [load_model_predictions(input_csv, run_root, model, observed_count, seed, device,
+                                      run_dir=run_dir, mask_seed=mask_seed) for model in models]
     if len(results) < 2:
-        print("可对比模型少于 2 个，跳过多模型曲线图。")
-        return
+        raise ValueError("Specify at least two comparison models")
 
     reference = results[0]
     sample_index = select_sample_index(
@@ -1306,10 +1108,11 @@ def plot_model_comparison(
 
     hidden = reference["hidden_indices"][:max_hidden]
     for result in results[1:]:
-        if result["hidden_indices"][:len(hidden)] != hidden:
-            raise ValueError(
-                "不同模型的 hidden sensors 不一致。请确认批量训练时使用了相同的 --mask-seed。"
-            )
+        if (result["hidden_indices"] != reference["hidden_indices"]
+                or result["dataset"].index != reference["dataset"].index
+                or result["layout_sha256"] != reference["layout_sha256"]
+                or not torch.equal(result["true"], reference["true"])):
+            raise ValueError("All models must use identical layouts, masks, windows and targets")
 
     time = list(range(reference["pred"].shape[1]))
     n = len(hidden)
@@ -1330,7 +1133,7 @@ def plot_model_comparison(
     if n == 1:
         axes = [axes]
     for ax, sensor_idx in zip(axes, hidden):
-        sensor = SENSORS[sensor_idx]
+        sensor = reference["dataset"].sensors[sensor_idx]
         measured = tensor_to_list(reference["true"][sample_index, :, sensor_idx])
         ax.plot(time, measured, label="Measured", linewidth=2.4, color="black")
         for result in results:
@@ -1361,7 +1164,7 @@ def plot_model_comparison(
             values_true = tensor_to_list(result["true"][sample_index][sample_mask])
             values_pred = tensor_to_list(result["pred"][sample_index][sample_mask])
         else:
-            raise ValueError(f"未知 scatter_scope：{scatter_scope}")
+            raise ValueError(f"Unknown scatter_scope: {scatter_scope}")
         ax.scatter(values_true, values_pred, s=3, alpha=0.18)
         lo, hi = finite_min_max(values_true, values_pred)
         ax.plot([lo, hi], [lo, hi], color="black", linewidth=1.0)
@@ -1377,13 +1180,13 @@ def plot_model_comparison(
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input", type=Path, default=DEFAULT_INPUT_CSV)
-    parser.add_argument("--run-root", type=Path, default=Path("runs_zhenshi/real_diffusion_wave/train_holdout"))
+    parser.add_argument("--input", "--data-root", type=Path, required=True)
+    parser.add_argument("--run-root", type=Path)
     parser.add_argument("--run-dir", type=Path, default=None)
-    parser.add_argument("--outdir", type=Path, default=Path("runs_zhenshi/real_diffusion_wave/figures"))
+    parser.add_argument("--outdir", type=Path, default=Path("runs/real_sensors/figures"))
     parser.add_argument("--summary-csv", type=Path, default=None)
-    parser.add_argument("--model", default="ours_lite", choices=MODEL_ORDER)
-    parser.add_argument("--compare-models", default="ours_lite,lstm,gru,transformer")
+    parser.add_argument("--model", default="conv_gru", choices=MODEL_ORDER)
+    parser.add_argument("--compare-models", default="")
     parser.add_argument("--observed-count", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--mask-seed", type=int, default=None)
@@ -1397,7 +1200,7 @@ def main():
     parser.add_argument("--curve-min-span", type=float, default=0.25)
     parser.add_argument(
         "--plot-holdout-combinations", action="store_true",
-        help="Plot the 8+1, 5+4, and 3+6 holdout settings in one figure.",
+        help="Compare multiple holdout settings in one figure.",
     )
     parser.add_argument(
         "--combination-only", action="store_true",
@@ -1452,23 +1255,12 @@ def main():
     ) and len(combination_counts) > 1:
         raise ValueError(
             "--run-dir points to one checkpoint directory and cannot be used for "
-            "multiple holdout settings. Use --run-root for 8+1/5+4/3+6."
+            "multiple holdout settings. Use --run-root for a matrix of runs."
         )
-    reference_observed_count = (
-        max(combination_counts)
-        if args.plot_holdout_combinations or args.combination_only
-        else args.observed_count
-    )
-    input_csv = resolve_input_csv(
-        requested_path=args.input,
-        run_root=args.run_root,
-        model=args.model,
-        observed_count=reference_observed_count,
-        seed=args.seed,
-        run_dir=args.run_dir,
-        mask_seed=args.mask_seed,
-    )
-    data_summary = validate_input_csv(input_csv)
+    if args.run_root is None and args.run_dir is None:
+        parser.error("Supply --run-root or --run-dir")
+    input_csv = args.input
+    experiments = sorted(group_by_experiment(read_rows(input_csv)))
     preflight_counts = (
         combination_counts
         if args.plot_holdout_combinations or args.combination_only
@@ -1482,12 +1274,13 @@ def main():
         run_dir=args.run_dir,
         mask_seed=args.mask_seed,
         sample_alignment=args.combination_sample_alignment,
-        available_experiments=data_summary["experiments"],
+        available_experiments=experiments,
     )
 
+    fresh_output(args.outdir)
     if not args.combination_only:
-        summary_csv = args.summary_csv or args.run_root / "all_summary.csv"
-        plot_summary(summary_csv, args.outdir)
+        if args.summary_csv:
+            plot_summary(args.summary_csv, args.outdir)
         plot_prediction_curves(
             input_csv=input_csv,
             run_root=args.run_root,
@@ -1507,25 +1300,26 @@ def main():
             curve_min_span=args.curve_min_span,
             scatter_scope=args.scatter_scope,
         )
-        plot_model_comparison(
-            input_csv=input_csv,
-            run_root=args.run_root,
-            outdir=args.outdir,
-            models=parse_models(args.compare_models),
-            observed_count=args.observed_count,
-            seed=args.seed,
-            sample_index=args.sample_index,
-            max_hidden=args.max_hidden,
-            device=torch.device(args.device),
-            run_dir=args.run_dir,
-            mask_seed=args.mask_seed,
-            curve_ylim_mode=args.curve_ylim_mode,
-            curve_ymin=args.curve_ymin,
-            curve_ymax=args.curve_ymax,
-            curve_ylim_pad=args.curve_ylim_pad,
-            curve_min_span=args.curve_min_span,
-            scatter_scope=args.scatter_scope,
-        )
+        if args.compare_models:
+            plot_model_comparison(
+                input_csv=input_csv,
+                run_root=args.run_root,
+                outdir=args.outdir,
+                models=parse_models(args.compare_models),
+                observed_count=args.observed_count,
+                seed=args.seed,
+                sample_index=args.sample_index,
+                max_hidden=args.max_hidden,
+                device=torch.device(args.device),
+                run_dir=args.run_dir,
+                mask_seed=args.mask_seed,
+                curve_ylim_mode=args.curve_ylim_mode,
+                curve_ymin=args.curve_ymin,
+                curve_ymax=args.curve_ymax,
+                curve_ylim_pad=args.curve_ylim_pad,
+                curve_min_span=args.curve_min_span,
+                scatter_scope=args.scatter_scope,
+            )
 
     if args.plot_holdout_combinations or args.combination_only:
         plot_holdout_configuration_comparison(

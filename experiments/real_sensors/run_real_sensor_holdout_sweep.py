@@ -1,55 +1,17 @@
 import argparse
-import csv
 import itertools
 import math
-import subprocess
 import sys
 from pathlib import Path
 
-from datasets.real_responses import check_cached_run, input_digest, run_parameters
+from datasets.real_responses import fresh_output
+from experiments.real_sensors.run_real_sensor_holdout_all import (
+    read_summary, stream_command, validate_runs, write_all_summary as write_csv,
+)
 
 
 def parse_csv_values(text, cast=str):
     return [cast(item.strip()) for item in text.split(",") if item.strip()]
-
-
-def stream_command(cmd, log_path):
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("w", encoding="utf-8") as log_file:
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        assert process.stdout is not None
-        for line in process.stdout:
-            print(line, end="", flush=True)
-            log_file.write(line)
-            log_file.flush()
-        return process.wait()
-
-
-def read_summary(path):
-    with path.open("r", encoding="utf-8-sig", newline="") as f:
-        rows = list(csv.DictReader(f))
-    return rows[0] if rows else {}
-
-
-def write_csv(path, rows):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not rows:
-        return
-    keys = []
-    for row in rows:
-        for key in row:
-            if key not in keys:
-                keys.append(key)
-    with path.open("w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=keys)
-        writer.writeheader()
-        writer.writerows(rows)
 
 
 def score_row(row):
@@ -63,8 +25,9 @@ def score_row(row):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input", type=Path, required=True)
-    parser.add_argument("--outdir", type=Path, default=Path("runs_zhenshi/real_diffusion_wave/sweep_ours_v2"))
+    parser.add_argument("--input", "--data-root", type=Path, required=True)
+    parser.add_argument("--layout", type=Path, required=True)
+    parser.add_argument("--outdir", type=Path, default=Path("runs/real_sensors/validation"))
     parser.add_argument("--observed-counts", default="8,5,3")
     parser.add_argument("--delta-loss-weights", default="0,0.1,0.2,0.5,0.8,1.0")
     parser.add_argument("--lrs", default="0.001,0.0005")
@@ -81,12 +44,11 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--mask-seed", type=int, default=0)
     parser.add_argument("--device", default="")
-    parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--stop-on-fail", action="store_true")
     args = parser.parse_args()
 
     if not args.input.exists():
-        raise FileNotFoundError(f"输入文件不存在：{args.input}")
+        raise FileNotFoundError(f"Missing input: {args.input}")
 
     observed_counts = parse_csv_values(args.observed_counts, int)
     delta_weights = parse_csv_values(args.delta_loss_weights, float)
@@ -95,8 +57,13 @@ def main():
     seq_lens = parse_csv_values(args.seq_lens, int)
     losses = parse_csv_values(args.losses, str)
 
-    digest = input_digest(args.input)
+    validate_runs(args.layout, observed_counts, ["multiscale_bigru"])
+    if not losses or set(losses) - {"huber", "mse", "l1"}:
+        raise ValueError("Expected losses from huber, mse and l1")
+    fresh_output(args.outdir)
     configs = list(itertools.product(observed_counts, delta_weights, lrs, hidden_dims, seq_lens, losses))
+    if not configs or len(configs) != len(set(configs)):
+        raise ValueError("Sweep must contain distinct, nonempty configurations")
     all_rows = []
     total = len(configs)
 
@@ -106,39 +73,17 @@ def main():
             f"_lr{str(lr).replace('.', 'p')}_h{hidden}_t{seq_len}_{loss}"
         )
         run_dir = args.outdir / run_name
-        summary_file = run_dir / f"validation_ours_lite_v2_obs{obs}_seed{args.seed}.csv"
-        done_file = run_dir / "DONE"
-        failed_file = run_dir / "FAILED"
-
+        summary_file = run_dir / f"validation_multiscale_bigru_obs{obs}_seed{args.seed}.csv"
         print(f"\n===== [{idx}/{total}] {run_name} =====", flush=True)
-        if done_file.exists() and summary_file.exists() and not args.overwrite:
-            row = read_summary(summary_file)
-            check_cached_run(row, digest, run_parameters(args, seq_len=seq_len, hidden_dim=hidden,
-                                                        lr=lr, loss=loss, delta_loss_weight=delta))
-            row.update({
-                "sweep_run": run_name,
-                "delta_loss_weight": delta,
-                "lr": lr,
-                "hidden_dim": hidden,
-                "seq_len_sweep": seq_len,
-                "loss": loss,
-                "status": "skipped_done",
-            })
-            all_rows.append(row)
-            print("跳过已完成。", flush=True)
-            continue
-
-        run_dir.mkdir(parents=True, exist_ok=True)
-        if failed_file.exists():
-            failed_file.unlink()
-
+        log_path = args.outdir / "logs" / f"{run_name}.log"
         cmd = [
             sys.executable,
-            "experiments/real_sensors/train_real_sensor_holdout.py",
+            "-m", "experiments.real_sensors.train_real_sensor_holdout",
+            "--layout", str(args.layout),
             "--validation-only",
             "--input", str(args.input),
             "--outdir", str(run_dir),
-            "--model", "ours_lite_v2",
+            "--model", "multiscale_bigru",
             "--observed-count", str(obs),
             "--seq-len", str(seq_len),
             "--stride", str(args.stride),
@@ -158,10 +103,8 @@ def main():
         if args.device:
             cmd.extend(["--device", args.device])
 
-        (run_dir / "command.txt").write_text(" ".join(cmd), encoding="utf-8")
-        code = stream_command(cmd, run_dir / "train_subprocess.log")
+        code = stream_command(cmd, log_path)
         if code == 0 and summary_file.exists():
-            done_file.write_text("ok\n", encoding="utf-8")
             row = read_summary(summary_file)
             row.update({
                 "sweep_run": run_name,
@@ -174,10 +117,9 @@ def main():
             })
             all_rows.append(row)
         else:
-            failed_file.write_text(f"exit_code={code}\n", encoding="utf-8")
             all_rows.append({
                 "sweep_run": run_name,
-                "model": "ours_lite_v2",
+                "model": "multiscale_bigru",
                 "observed_count": obs,
                 "delta_loss_weight": delta,
                 "lr": lr,
@@ -186,14 +128,14 @@ def main():
                 "loss": loss,
                 "status": "failed",
                 "exit_code": code,
-                "log_path": str(run_dir / "train_subprocess.log"),
+                "log_path": str(log_path),
             })
             if args.stop_on_fail:
                 break
 
         write_csv(args.outdir / "sweep_summary_partial.csv", all_rows)
 
-    finished = [row for row in all_rows if row.get("status") in {"done", "skipped_done"}]
+    finished = [row for row in all_rows if row.get("status") == "done"]
     for row in finished:
         row["selection_score"] = score_row(row)
     best = []
@@ -206,9 +148,7 @@ def main():
     if not best or len(finished) != total:
         raise RuntimeError("Incomplete validation sweep; check sweep_summary.csv")
     write_csv(args.outdir / "sweep_best_by_observed_count.csv", best)
-    print(f"\n扫参结束：{args.outdir}")
-    print(f"汇总：{args.outdir / 'sweep_summary.csv'}")
-    print(f"最佳：{args.outdir / 'sweep_best_by_observed_count.csv'}")
+    print(f"Validation summary: {args.outdir / 'sweep_summary.csv'}")
 
 
 if __name__ == "__main__":

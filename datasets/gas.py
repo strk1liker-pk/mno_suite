@@ -1,11 +1,37 @@
-import os
 import h5py
 import numpy as np
 import torch
 
 from torch.utils.data import DataLoader, Dataset
 
+from datasets.paths import require_file
 from datasets.splits import partition_samples, sample_keys, split_policy as configured_policy
+
+
+def validate_record(group, grid_size):
+    keys = ("full_concentration", "sparse_coords", "sparse_values", "wind_u", "wind_v", "source_mask")
+    for key in keys:
+        if key not in group or not isinstance(group[key], h5py.Dataset):
+            raise ValueError(f"{group.name}: missing dataset {key}")
+        if group[key].dtype.kind not in "biuf":
+            raise ValueError(f"{group.name}/{key}: expected numeric values")
+    shape = group["full_concentration"].shape
+    if len(shape) != 3 or min(shape) < 1 or shape[1] != shape[2]:
+        raise ValueError(f"{group.name}: expected full_concentration [T, H, H], got {shape}")
+    length, size, _ = shape
+    if grid_size is not None and grid_size != size:
+        raise ValueError(f"{group.name}: --grid-size={grid_size} but data grid is {size}")
+    coords = group["sparse_coords"][:]
+    if (coords.ndim != 2 or coords.shape[1] != 2 or len(coords) == 0
+            or not np.isfinite(coords).all() or (coords < 0).any() or (coords >= size).any()
+            or not np.equal(coords, np.floor(coords)).all()):
+        raise ValueError(f"{group.name}: sparse_coords must contain valid integer (x, y) grid indices")
+    expected = {"sparse_values": (length, len(coords), 1), "wind_u": (length,),
+                "wind_v": (length,), "source_mask": (size, size)}
+    for key, dims in expected.items():
+        if group[key].shape != dims:
+            raise ValueError(f"{group.name}/{key}: expected {dims}, got {group[key].shape}")
+    return length, size
 
 
 def to_torch_array(value, dtype=np.float32, torch_dtype=torch.float32):
@@ -23,7 +49,7 @@ class GasDataset(Dataset):
         which="training",
         nf=0,
         training_samples: int = 0,
-        s=256,
+        s=None,
         in_dist: bool = True,
         data_root: str | None = None,
         return_sequence: bool = False,
@@ -42,16 +68,7 @@ class GasDataset(Dataset):
         self.seq_len = seq_len
         self.window_stride = window_stride
 
-        self.data_root = os.fspath(data_root) if data_root else os.getenv("DATA_ROOT")
-        self.h5_hint = os.getenv("DATA_H5_HINT", None)
-
-        self.file_data = self._resolve_data_path()
-
-        if not os.path.exists(self.file_data):
-            raise FileNotFoundError(
-                f"GasDataset cannot find data file: {self.file_data}"
-            )
-
+        self.data_root = self.file_data = str(require_file(data_root).resolve())
         self.reader = h5py.File(self.file_data, "r")
         try:
             self.sample_keys = sample_keys(self.reader)
@@ -68,11 +85,7 @@ class GasDataset(Dataset):
             self.index_table = []
             for idx in self.sample_ids:
                 group = self.reader[self.sample_keys[idx]]
-                if "full_concentration" not in group:
-                    raise ValueError(f"{group.name} has no full_concentration sequence")
-                length = group["full_concentration"].shape[0]
-                if length == 0:
-                    raise ValueError(f"Empty sequence: {group.name}")
+                length, self.s = validate_record(group, self.s)
                 if return_sequence and length < seq_len:
                     raise ValueError(f"{group.name}: expected at least {seq_len} frames, found {length}")
                 stop = length - seq_len + 1 if return_sequence else length
@@ -99,39 +112,15 @@ class GasDataset(Dataset):
         return {"record": key, "offset": offset, "les_run_id": run,
                 "frame_start": "" if start is None else int(start) + offset}
 
-    def _resolve_data_path(self) -> str:
-        if self.data_root and self.data_root.endswith((".h5", ".hdf5")):
-            return self.data_root
-        root_dir = self.data_root or os.getcwd()
-        if self.h5_hint and os.path.isfile(self.h5_hint):
-            if not self.data_root or os.path.samefile(os.path.dirname(os.path.abspath(self.h5_hint)), root_dir):
-                return self.h5_hint
+    def __getstate__(self):
+        # Spawned DataLoader workers must open their own HDF5 handles.
+        state = vars(self).copy()
+        state.pop("reader")
+        return state
 
-        candidates = []
-
-        if self.s >= 256:
-            candidates.extend(["gas_data_2.h5", "gas_data_256.h5"])
-
-        else:
-            candidates.extend(["gas_data_small.h5", "gas_data_128.h5"])
-
-        candidates.extend(
-            [
-                f"gas_data_{self.s}.h5",
-                "gas_data.h5",
-                "gas_data_small.h5",
-                "gas_data_2.h5",
-            ]
-        )
-
-        for nm in candidates:
-
-            path = os.path.join(root_dir, nm)
-
-            if os.path.exists(path):
-                return path
-
-        return os.path.join(root_dir, candidates[0])
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.reader = h5py.File(self.file_data, "r")
 
     def __len__(self):
         return self.length
@@ -160,7 +149,10 @@ class GasDataset(Dataset):
             grp["source_mask"][:]
         ).unsqueeze(0).float()
 
-        return conc_seq, pos, val_seq, wu, wv, src_mask
+        data = (conc_seq, pos, val_seq, wu, wv, src_mask)
+        if any(not torch.isfinite(v).all() for v in data):
+            raise ValueError(f"{grp.name}: nonfinite values in window starting at {t_start}")
+        return data
 
     def get_grid(self):
 
@@ -175,11 +167,7 @@ class GasDataset(Dataset):
 def build_loaders(batch_size: int, training_samples: int, grid_size: int, n_fourier: int = 0,
                   data_root: str | None = None, num_workers: int = 4, stride: int = 1, seq_len: int = 8):
     """Use the same split policy for the backbone, prior, ablations and evaluation."""
-    path = os.path.abspath(data_root or os.getenv("DATA_ROOT") or "data")
-    if os.path.isdir(path):
-        path = os.path.join(path, "gas_data_2.h5" if grid_size >= 256 else "gas_data_small.h5")
-    if not os.path.isfile(path):
-        raise FileNotFoundError(path)
+    path = require_file(data_root)
 
     options = dict(
         nf=n_fourier, training_samples=training_samples, s=grid_size, data_root=path,
@@ -199,10 +187,7 @@ def build_loaders(batch_size: int, training_samples: int, grid_size: int, n_four
 
 def collate_gas(batch):
 
-    """
-    智能 Collate 函数：
-    自动识别是时序数据 (6 元组) 还是静态数据 (5 元组)
-    """
+    """Pad observations and retain the validity mask for each window."""
 
     if len(batch[0]) == 6:
 
@@ -237,7 +222,6 @@ def collate_gas(batch):
 
     else:
 
-        # 保持旧版逻辑
         x_list, y_list, pos_list, val_list, mask_like_list = zip(*batch)
 
         def to_tensor(t):

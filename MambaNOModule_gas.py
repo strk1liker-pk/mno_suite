@@ -16,11 +16,9 @@ from training.filtered_networks import LReLu
 from models.lno_fusion import WindAwareGCN
 
 
-
 class ConvGRU2d(nn.Module):
     """
-    专为时空流体演化设计的 2D 卷积 GRU 记忆模块
-    将放置在 Mamba U-Net 的最深处（瓶颈层），负责跨帧传递浓度和动量的物理记忆。
+    Carry bottleneck features across frames using a convolutional GRU.
     """
     def __init__(self, in_channels, hidden_channels, kernel_size=3):
         super().__init__()
@@ -166,7 +164,6 @@ class PatchMerging2D(nn.Module):
         super().__init__()
         self.in_channels = dim
         self.out_channels = out_channels
-        # self.norm = norm_layer(4 * dim)
         self.in_size = insize
         self.out_size = outsize
         self.conv_kernel = 1
@@ -176,21 +173,21 @@ class PatchMerging2D(nn.Module):
 
         cutoff_den = 2.0001
         half_width_mult = 0.8
-        self.in_cutoff  = self.in_size / cutoff_den # 输入size的截断频率
+        self.in_cutoff  = self.in_size / cutoff_den
         self.out_cutoff = self.out_size / cutoff_den
-        self.in_halfwidth = half_width_mult*self.in_size - self.in_size / cutoff_den # 0.8 * 采样率 - 截断频率 0.8是为了确定频域范围的半宽度
+        self.in_halfwidth = half_width_mult*self.in_size - self.in_size / cutoff_den
         self.out_halfwidth = half_width_mult*self.out_size - self.out_size / cutoff_den
 
-        self.act = LReLu(in_channels           = self.in_channels, #In _channels is not used in these settings 这个激活函数只是有输入，是改变不了通道的
+        self.act = LReLu(in_channels           = self.in_channels,
                          out_channels          = self.out_channels,
                          in_size               = self.in_size,
                          out_size              = self.out_size,
-                         in_sampling_rate      = self.in_size,    # 采样频率
-                         out_sampling_rate     = self.out_size,    # 采样频率
-                         in_cutoff             = self.in_cutoff,  # 截断频率
-                         out_cutoff            = self.out_cutoff,  # 截断频率
-                         in_half_width         = self.in_halfwidth,  # 半过渡带宽 f_h
-                         out_half_width        = self.out_halfwidth,  # 半过渡带宽 f_h
+                         in_sampling_rate      = self.in_size,
+                         out_sampling_rate     = self.out_size,
+                         in_cutoff             = self.in_cutoff,
+                         out_cutoff            = self.out_cutoff,
+                         in_half_width         = self.in_halfwidth,
+                         out_half_width        = self.out_halfwidth,
                          filter_size           = 6,
                          lrelu_upsampling      = 2,
                          is_critically_sampled = False,
@@ -199,11 +196,9 @@ class PatchMerging2D(nn.Module):
     def forward(self, x):
         x = self.convolution(x)
         x = x.float()
-        # with torch.amp.autocast(enabled=False):
         x = x.contiguous(memory_format = torch.contiguous_format)
         x = x.to(memory_format=torch.channels_last)
         x = filtered_activation(self.act, x.float())
-        # x = self.norm(x)
 
         return x
 
@@ -212,7 +207,6 @@ class SS2D(nn.Module):
         self,
         d_model,
         d_state=16,
-        # d_state="auto", # 20240109
         insize = 64,
         use_scan: bool = True,
         d_conv=3,
@@ -235,7 +229,6 @@ class SS2D(nn.Module):
         self.d_model = d_model
         self.d_state = d_state
         self.use_scan = bool(use_scan)
-        # self.d_state = math.ceil(self.d_model / 6) if d_state == "auto" else d_model # 20240109
         self.d_conv = d_conv
         self.expand = expand
         self.d_inner = int(self.expand * self.d_model)
@@ -251,22 +244,21 @@ class SS2D(nn.Module):
             padding=(d_conv - 1) // 2,
             **factory_kwargs,
         )
-        # self.act = nn.SiLU()
         self.in_size = insize
         cutoff_den = 2.0001
         half_width_mult = 0.8
-        self.in_cutoff  = self.in_size / cutoff_den # 输入size的截断频率
-        self.in_halfwidth = half_width_mult*self.in_size - self.in_size / cutoff_den # 0.8 * 采样率 - 截断频率 0.8是为了确定频域范围的半宽度
+        self.in_cutoff  = self.in_size / cutoff_den
+        self.in_halfwidth = half_width_mult*self.in_size - self.in_size / cutoff_den
         self.act = LReLu(in_channels           = self.d_inner, #In _channels is not used in these settings
                          out_channels          = self.d_inner,
                          in_size               = self.in_size,
                          out_size              = self.in_size,
-                         in_sampling_rate      = self.in_size,    # 采样频率
-                         out_sampling_rate     = self.in_size,    # 采样频率
-                         in_cutoff             = self.in_cutoff,  # 截断频率
-                         out_cutoff            = self.in_cutoff,  # 截断频率
-                         in_half_width         = self.in_halfwidth,  # 半过渡带宽 f_h
-                         out_half_width        = self.in_halfwidth,  # 半过渡带宽 f_h
+                         in_sampling_rate      = self.in_size,
+                         out_sampling_rate     = self.in_size,
+                         in_cutoff             = self.in_cutoff,
+                         out_cutoff            = self.in_cutoff,
+                         in_half_width         = self.in_halfwidth,
+                         out_half_width        = self.in_halfwidth,
                          filter_size           = 6,
                          lrelu_upsampling      = 2,
                          is_critically_sampled = False,
@@ -356,49 +348,6 @@ class SS2D(nn.Module):
         D._no_weight_decay = True
         return D
 
-    def forward_corev0(self, x: torch.Tensor):
-        self.selective_scan = selective_scan_fn
-
-        B, C, H, W = x.shape
-        L = H * W
-        K = 4
-
-        # 这里是4个不同方向的扫描，先扫描，再输入SSM
-        x_hwwh = torch.stack([x.contiguous().view(B, -1, L), torch.transpose(x, dim0=2, dim1=3).contiguous().view(B, -1, L)], dim=1).view(B, 2, -1, L)
-        xs = torch.cat([x_hwwh, torch.flip(x_hwwh, dims=[-1])], dim=1) # (b, k, d, l)
-
-        x_dbl = torch.einsum("b k d l, k c d -> b k c l", xs.view(B, K, -1, L), self.x_proj_weight)
-        # x_dbl = x_dbl + self.x_proj_bias.view(1, K, -1, 1)
-        dts, Bs, Cs = torch.split(x_dbl, [self.dt_rank, self.d_state, self.d_state], dim=2)
-        dts = torch.einsum("b k r l, k d r -> b k d l", dts.view(B, K, -1, L), self.dt_projs_weight)
-        # dts = dts + self.dt_projs_bias.view(1, K, -1, 1)
-
-        xs = xs.float().view(B, -1, L) # (b, k * d, l) [16, 128, 4096]
-        dts = dts.contiguous().float().view(B, -1, L) # (b, k * d, l) [16, 128, 4096]
-        Bs = Bs.float().view(B, K, -1, L) # (b, k, d_state, l) [16, 4, 16, 4096]
-        Cs = Cs.float().view(B, K, -1, L) # (b, k, d_state, l) [16, 4, 16, 4096]
-        Ds = self.Ds.float().view(-1) # (k * d)
-        # As = -torch.exp(self.A_logs.float()).view(-1, self.d_state)  # (k * d, d_state) [128, 16]
-        A_safe = torch.clamp(self.A_logs.float(), min=1e-6, max=math.log(1e+3))
-        As = -torch.exp(A_safe)
-        dt_projs_bias = self.dt_projs_bias.float().view(-1) # (k * d)
-        dts = torch.clamp(dts,min=1e-6,max = 10.0)
-        out_y = self.selective_scan(
-            xs, dts,
-            As, Bs, Cs, Ds, z=None,
-            delta_bias=dt_projs_bias,
-            delta_softplus=True,
-            return_last_state=False,
-        ).view(B, K, -1, L)
-        assert out_y.dtype == torch.float
-
-        inv_y = torch.flip(out_y[:, 2:4], dims=[-1]).view(B, 2, -1, L)
-        wh_y = torch.transpose(out_y[:, 1].view(B, -1, W, H), dim0=2, dim1=3).contiguous().view(B, -1, L)
-        invwh_y = torch.transpose(inv_y[:, 1].view(B, -1, W, H), dim0=2, dim1=3).contiguous().view(B, -1, L)
-
-        return out_y[:, 0], inv_y[:, 0], wh_y, invwh_y
-
-    # an alternative to forward_corev1
     def forward_corev1(self, x: torch.Tensor):
         self.selective_scan = selective_scan_fn
 
@@ -410,12 +359,10 @@ class SS2D(nn.Module):
         xs = torch.cat([x_hwwh, torch.flip(x_hwwh, dims=[-1])], dim=1) # (b, k, d, l)
 
         x_dbl = torch.einsum("b k d l, k c d -> b k c l", xs.view(B, K, -1, L), self.x_proj_weight)
-        # x_dbl = x_dbl + self.x_proj_bias.view(1, K, -1, 1)
         dts, Bs, Cs = torch.split(x_dbl, [self.dt_rank, self.d_state, self.d_state], dim=2)
         dts = torch.einsum("b k r l, k d r -> b k d l", dts.view(B, K, -1, L), self.dt_projs_weight)
-        # dts = dts + self.dt_projs_bias.view(1, K, -1, 1)
 
-        # 我修改不了进入到selective_scan里的代码，所以我决定逆推到缩放Bs,Cs,Ds或者As
+        # Pack four directions as separate FP32 channels for the scan kernel.
         xs = xs.float().view(B, -1, L) # (b, k * d, l)
         dts = dts.contiguous().float().view(B, -1, L) # (b, k * d, l)
         Bs = Bs.float().view(B, K, -1, L) # (b, k, d_state, l)
@@ -462,8 +409,7 @@ class SS2D(nn.Module):
         z = nn.functional.interpolate(z, size = self.in_size,mode='bicubic', antialias = True)
         z = z.permute(0,2,3,1)
 
-        y = y * z # self.gamma 目标是:对网络层的输出进行缩放
-        # y = y * F.silu(z)
+        y = y * z
         out = self.out_proj(y)
         if self.dropout is not None:
             out = self.dropout(out)
@@ -622,17 +568,14 @@ class VSSLayer_up(nn.Module):
 
 
     def forward(self, x, skip_x=None):
-        # 1. 严格先进行上采样 (比如 16 -> 32)
         if self.upsample is not None:
             x = x.permute(0,3,1,2).contiguous()
             x = self.upsample(x)
             x = x.permute(0,2,3,1).contiguous()
 
-        # 2. 上采样后尺寸完全匹配，再融入对应层级的 Encoder 细节
         if skip_x is not None:
             x = x + skip_x
 
-        # 3. 过 Mamba 扫描模块
         for blk in self.blocks:
             if self.use_checkpoint:
                 x = checkpoint.checkpoint(blk, x)
@@ -676,7 +619,6 @@ class MambaNO(nn.Module):
         if backbone_variant not in {"modified", "stable"}:
             raise ValueError(f"Unknown MambaNO backbone_variant: {backbone_variant}")
         self.backbone_variant = backbone_variant
-        # 维度与尺寸计算
         if isinstance(embed_dim, int):
             self.dims_encoder = [int(embed_dim * 2 ** i_layer) for i_layer in range(self.num_layers)]
         self.dims_decoder = self.dims_encoder[::-1]
@@ -685,7 +627,6 @@ class MambaNO(nn.Module):
             self.encoder_sizes = [int(in_size * 2 ** (-i_layer)) for i_layer in range(self.num_layers)]
         self.decoder_sizes = self.encoder_sizes[::-1]
 
-        # 特征映射层
         self.patch_embed = LiftProjectBlock(in_channels=4, out_channels=self.embed_dim,
                                             in_size=in_size, out_size=in_size, conv_kernel=3)
         self.pos_drop = nn.Dropout(p=drop_rate)
@@ -707,16 +648,13 @@ class MambaNO(nn.Module):
                     norm_layer(self.dims_decoder[i_layer + 1])
                 ))
 
-        # ==========================================================
-        # 1. Encoder: CNO残差块网络 (局部的下采样骨架)
-        # ==========================================================
-        self.res_nets = nn.ModuleList() # 外层是一个 ModuleList
+        self.res_nets = nn.ModuleList()
         self.N_res = depths
         self.N_res_neck = N_res_neck
 
         for l in range(self.num_layers):
-            blocks = nn.ModuleList() # 内层也是一个 ModuleList
-            # 动态判断当前层有几个卷积块：如果到了最深处(瓶颈层)，用 N_res_neck，否则用 depths
+            blocks = nn.ModuleList()
+            # Use the bottleneck depth at the coarsest resolution.
             num_blocks = self.N_res_neck if l == self.num_layers - 1 else self.N_res[l]
 
             for i in range(num_blocks):
@@ -724,12 +662,8 @@ class MambaNO(nn.Module):
                                             cutoff_den=2.0001, conv_kernel=3, filter_size=6,
                                             lrelu_upsampling=2, half_width_mult=0.8, radial=False,
                                             batch_norm=True, activation='cno_lrelu'))
-            # 把当前层的 blocks 整体作为一个组，塞进外层列表
             self.res_nets.append(blocks)
 
-        # ==========================================================
-        # 2. Decoder: CNO残差块网络 (局部的上采样+特征搅拌骨架)
-        # ==========================================================
         self.dec_res_nets = nn.ModuleList()
         if self.backbone_variant == "modified":
             for l in range(self.num_layers):
@@ -782,7 +716,6 @@ class MambaNO(nn.Module):
                     )
                 )
 
-        # 头部输出层
         self.final_conv = LiftProjectBlock(in_channels=self.embed_dim, out_channels=1,
                                            in_size=in_size, out_size=in_size, conv_kernel=3)
         self.final_src = nn.Sequential(
@@ -793,7 +726,7 @@ class MambaNO(nn.Module):
 
         self.apply(self._init_weights)
 
-        # ======== 稀疏同化模块 (LNO + GCN) ========
+        # Sparse sensor assimilation
         self.use_lno = bool(use_lno)
         if self.use_lno:
             Cb = self.dims_encoder[-1]
@@ -816,7 +749,7 @@ class MambaNO(nn.Module):
         else:
             self.register_buffer('lno_grid', torch.empty(0, 2), persistent=False)
 
-        # ======== 隐空间大脑 (Latent Solver) ========
+        # Latent state update
         Cb = self.dims_encoder[-1]
         self.latent_mamba = (
             (
@@ -871,7 +804,6 @@ class MambaNO(nn.Module):
         if self.gcn is not None:
             v_emb = self.gcn(v_emb, pos, wind_at_sensors, mask)
 
-        # 对齐的张量乘法
         agg = torch.einsum('bmh,bmc->bhc', w, v_emb).view(B, Hb, Wb, Cb).to(dtype)
         agg_proj = self.obs_proj(agg)
 
@@ -903,27 +835,21 @@ class MambaNO(nn.Module):
             return x, skip_list
 
         for i in range(self.num_layers):
-            # 2. 为 CNO 残差块准备 NCHW 输入
+            # Residual blocks operate on NCHW; skip connections use NHWC.
             y_nchw = x.permute(0, 3, 1, 2).contiguous()
 
-            # 执行卷积残差块
             layer_blocks = self.res_nets[i]
             for blk in layer_blocks:
-                # 保持你原始的 checkpoint 逻辑
                 if self.use_checkpoint:
                     y_nchw = checkpoint.checkpoint(blk, y_nchw, use_reentrant=False)
                 else:
                     y_nchw = blk(y_nchw)
 
-            # 3. 转回 NHWC：存入 skip_list 并作为后续输入
             y_nhwc = y_nchw.permute(0, 2, 3, 1).contiguous()
             skip_list.append(y_nhwc)
 
             if i < self.num_layers - 1:
-                # 整体调用下采样 Sequential (AvgPool + Conv + Norm)
-                # 因为该模块内部全是卷积/池化，必须喂 NCHW
                 x_nchw = self.downsamples[i](y_nchw)
-                # 重新回到 NHWC 轨道
                 x = x_nchw.permute(0, 2, 3, 1).contiguous()
             else:
                 x = y_nhwc
@@ -936,24 +862,18 @@ class MambaNO(nn.Module):
                 x = layer_up(x, skip_x=skip_list[-(index + 1)])
             return x
 
-        # x 此时是 (B, H, W, C)
         for inx in range(self.num_layers):
             if inx == 0:
                 x = x + skip_list[-1]
             else:
-                # 【正确的上采样逻辑】
                 x_nchw = x.permute(0,3,1,2).contiguous()
-                # 1. 空间分辨率翻倍 (使用最近邻或双线性防棋盘效应)
                 x_up = F.interpolate(x_nchw, scale_factor=2.0, mode='bilinear', align_corners=False)
-                # 2. 通道维度压缩
                 x_up = self.upsamples[inx-1][0](x_up)
                 x = x_up.permute(0,2,3,1).contiguous()
                 x = self.upsamples[inx-1][1](x) # LayerNorm
 
-                # 3. 加上跳跃连接 (形状一定能对齐)
                 x = x + skip_list[-(inx + 1)]
 
-            # 使用 Decoder 残差块搅拌特征
             x_nchw = x.permute(0,3,1,2).contiguous()
             layer_blocks = self.dec_res_nets[inx]
             for blk in layer_blocks:
@@ -979,21 +899,17 @@ class MambaNO(nn.Module):
         B, T, C_in, H, W = x_seq.shape
         pred_c_list, pred_src_list = [], []
 
-        # 初始化 ConvGRU 的隐藏状态，随着时间 t 不断累积流体惯性
+        # The recurrent state is local to this input window.
         h_state = None
 
-        #如果已经进行了归一化操作，这里就不需要
-        #obs_pos_norm = obs_pos / (self.encoder_sizes[0] - 1.0) if obs_pos is not None else None
         obs_pos_norm = obs_pos if obs_pos is not None else None
 
 
         for t in range(T):
             x_t = x_seq[:, t, ...]
 
-            # 1. 编码器降维 (128x128 -> 16x16)
             feat_nhwc, skip_list = self.forward_features(x_t)
 
-            # 2. 隐空间稀疏注入 (GCN + LNO)
             if self.use_lno and (obs_pos_norm is not None) and (val_seq is not None):
                 v_t = val_seq[:, t, ...]
                 if self.gcn is not None:
@@ -1008,16 +924,13 @@ class MambaNO(nn.Module):
             if self.backbone_variant == "modified":
                 feat_nhwc = self.latent_mamba(feat_nhwc)
 
-            # 4. 隐空间时间动态推演；消融时保持当前帧扫描特征不变。
             if self.temporal_gru is not None:
                 feat_nchw = feat_nhwc.permute(0, 3, 1, 2).contiguous()
                 h_state = self.temporal_gru(feat_nchw, h_state)
                 feat_nhwc = h_state.permute(0, 2, 3, 1).contiguous()
 
-            # 5. 解码器升维与特征重构
             dec_out = self.forward_features_up(feat_nhwc, skip_list)
 
-            # 6. 多头输出预测 (浓度场与源项定位)
             pred_c_t, pred_src_t = self.forward_final(dec_out)
 
             pred_c_list.append(pred_c_t)

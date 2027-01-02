@@ -4,8 +4,7 @@ import torch.nn.functional as F
 
 class WindAwareGCN(nn.Module):
     """
-    风向感知图卷积网络 (Wind-Aware GCN)
-    用于在稀疏传感器之间构建基于“迎风格式”的有向图，并进行特征传递。
+    Wind-aware message passing between sparse observation nodes.
     """
     def __init__(self, in_dim, out_dim, sigma=0.1):
         super().__init__()
@@ -17,38 +16,32 @@ class WindAwareGCN(nn.Module):
 
     def forward(self, x, pos, wind_vec, mask):
         """
-        x: (B, M, C) 传感器的浓度特征
-        pos: (B, M, 2) 传感器归一化坐标 [0,1]
-        wind_vec: (B, M, 2) 传感器所在位置的风速向量 (u, v)
-        mask: (B, M) 有效传感器掩码 (bool)
+        x: (B, M, C) sensor features
+        pos: (B, M, 2) sensor positions in [0, 1]
+        wind_vec: (B, M, 2) wind components (u, v)
+        mask: (B, M) valid sensor indicators
         """
         B, M, _ = pos.shape
 
-        # 1. 计算距离平方矩阵 (B, M, M)
         dist_sq = torch.cdist(pos, pos) ** 2
 
-        # 行 i 接收列 j 的信息，位移为 p_i - p_j。
+        # Node i receives from j along p_i - p_j.
         dir_vec = pos.unsqueeze(2) - pos.unsqueeze(1)
-        # 增加 eps 防止坐标重合产生 NaN
         dir_vec = F.normalize(dir_vec, p=2, dim=-1, eps=1e-8)
 
-        # 3. 提取风向并计算夹角余弦值
         wind_norm = F.normalize(wind_vec, p=2, dim=-1, eps=1e-8).unsqueeze(2) # (B, M, 1, 2)
         cos_theta = (dir_vec * wind_norm).sum(dim=-1) # (B, M, M)
 
-        # 4. 构建迎风格式边权：距离高斯衰减 * 顺风截断 (max(0, cos))
-        # 只保留由上游节点 j 指向目标节点 i 的边。
+        # Weight upstream neighbors by Gaussian distance decay and flow alignment.
         weight = torch.exp(- dist_sq / (self.sigma ** 2)) * F.relu(cos_theta)
 
-        # 5. 掩码处理：消除无效/填充节点的影响
         valid_mask = mask.unsqueeze(1) & mask.unsqueeze(2)
         weight = weight.masked_fill(~valid_mask, 0.0)
 
         weight_sum = weight.sum(dim=-1, keepdim=True)
-        # 无上游邻居的行保持为零，避免反向传播经过 0/0。
+        # Keep rows without upstream neighbors zero, including in the backward pass.
         weight = weight / weight_sum.masked_fill(weight_sum == 0, 1.0)
 
-        # 图卷积
         out = torch.bmm(weight, x)
         out = F.gelu(self.linear1(out))
         out = self.linear2(out)
@@ -169,7 +162,7 @@ class LNOFusion(nn.Module):
             return x + self.alpha * out
 
         else:
-            assert self.grid_size is not None, "scatter 模式需要指定 grid_size"
+            assert self.grid_size is not None, "scatter mode requires grid_size"
             xs = (obs_pos[..., 0].clamp(0, 1) * (W - 1)).round().long()
             ys = (obs_pos[..., 1].clamp(0, 1) * (H - 1)).round().long()
             grid = torch.zeros(B, E, H, W, device=x.device)
