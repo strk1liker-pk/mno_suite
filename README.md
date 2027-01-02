@@ -88,16 +88,29 @@ For multiple ratios, replace `--data-root` with `--ratios 1pct 2pct --data-dir d
 
 ### Measured sensor responses
 
-Copy the [layout template](configs/sensor_layout_example.json) to `configs/sensor_layout_local.json`. Fill in your sensor IDs, normalized coordinates, column names and wind calibration, then remove `example_only` from the copy.
+Copy the [layout template](configs/sensor_layout_example.json) to `configs/sensor_layout_local.json`. Enter the sensor IDs, normalized coordinates, column names and wind calibration, then remove the `example_only` key from the copy.
 
-The default split needs at least three independent releases, each in a separate CSV or XLSX file in `data/raw/`. The three-sensor example uses 10 background readings followed by at least 8 measurements per release.
+The default training, validation and test split requires at least three independent releases. Store each release in `data/raw/` as a CSV or XLSX file with a unique base name.
+
+**Preprocess the readings.** This example estimates each sensor's background from the first 10 rows of each file. Each release needs at least 8 more readings for one input window.
 
 ```bash
-python -m tools.preprocess_sensors --data-root data/raw --layout configs/sensor_layout_local.json --baseline-rows 10 --outdir data/prepared
-python -m experiments.real_sensors.run_real_sensor_field_pipeline @configs/real_sensors.args --input data/prepared/sensor_readings.csv --layout configs/sensor_layout_local.json --observed-counts 2,1 --outroot runs/real_sensors/demo
+python -m tools.preprocess_sensors \
+  --data-root data/raw \
+  --layout configs/sensor_layout_local.json \
+  --baseline-rows 10 --outdir data/prepared
 ```
 
-The pipeline splits the data by release. It divides all background-corrected readings by the largest absolute response in the training releases. The evaluation compares predictions with measurements at held-out sensors.
+**Train and evaluate.** For three sensors, `--observed-counts 2,1` runs two experiments: observe two sensors and predict the third, then observe one sensor and predict the other two.
+
+```bash
+python -m experiments.real_sensors.run_real_sensor_field_pipeline @configs/real_sensors.args \
+  --input data/prepared/sensor_readings.csv \
+  --layout configs/sensor_layout_local.json \
+  --observed-counts 2,1 --outroot runs/real_sensors/demo
+```
+
+The pipeline splits the data by release and normalizes all background-corrected readings by the largest absolute response in the training releases. It evaluates predictions at the held-out sensors.
 
 ## Evaluation
 
