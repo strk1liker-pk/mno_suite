@@ -171,13 +171,13 @@ def main() -> None:
         "--noise-rel",
         type=float,
         default=0.0,
-        help="Relative observation noise. Keep at 0 for layout-only generalization.",
+        help="Relative observation noise (0 isolates layout changes).",
     )
     parser.add_argument(
         "--noise-abs",
         type=float,
         default=0.0,
-        help="Absolute observation noise. Keep at 0 for layout-only generalization.",
+        help="Absolute observation noise (0 isolates layout changes).",
     )
     args = parser.parse_args()
 

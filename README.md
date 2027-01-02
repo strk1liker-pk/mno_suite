@@ -2,23 +2,23 @@
 
 ## Overview
 
-This repository provides the implementation of LIFT for sparse-sensor gas concentration field reconstruction. Original datasets, pretrained weights, and historical experiment outputs are not distributed. A synthetic demo is provided for functional verification. Users can adapt the data loaders to their own datasets.
+LIFT reconstructs time-varying gas concentration fields from sparse sensor readings and wind measurements.
 
 ## Installation
 
-Run commands from the repository root with Python 3.10 or later. For the CPU demo:
+Use Python 3.10 or later and run commands from the repository root. Install the CPU demo dependencies:
 
 ```bash
 python -m pip install -r requirements-cpu.txt
 ```
 
-For full LIFT, install a CUDA build of PyTorch on Linux, a compatible CUDA toolkit and a C++ compiler for the Mamba selective-scan and filtered activation extensions. Install the experiment dependencies:
+To run LIFT on Linux, install PyTorch with CUDA support, a matching CUDA toolkit and a C++ compiler. Then install the experiment dependencies:
 
 ```bash
 python -m pip install -r requirements.txt
 ```
 
-Supply the external implementations needed by the selected model under their respective licenses:
+Add the external components for your model under their respective licenses:
 
 | Model | External files relative to this directory |
 | --- | --- |
@@ -29,11 +29,13 @@ Supply the external implementations needed by the selected model under their res
 
 ## Quick Start
 
+The CPU demo runs the wind-aware graph and a small ResNet on synthetic HDF5 sequences. It checks predictions, losses, gradients and reconstruction metrics.
+
 ```bash
 python -m examples.synthetic_demo --device cpu
 ```
 
-The demo creates temporary HDF5 records, constructs sparse observations and checks predictions, losses, gradients and reconstruction metrics. CPU mode exercises the wind-aware graph and a small ResNet separately. With the full dependencies, run the LIFT backbone with randomly initialized weights:
+Run the full LIFT backbone on the GPU with synthetic inputs and randomly initialized weights:
 
 ```bash
 python -m examples.synthetic_demo --device cuda
@@ -41,9 +43,11 @@ python -m examples.synthetic_demo --device cuda
 
 ## Model Architecture
 
-LIFT encodes a sequence of observation masks, sparse readings and wind components. A wind-aware GCN exchanges features between sensors, and LNO fuses sensor features with the latent grid. A two-dimensional Mamba scan and a ConvGRU model spatial and temporal dependencies. The decoder predicts concentration and source logits.
+At each time step, the encoder maps the observation mask, sensor readings and wind components to a coarse grid. A wind-aware graph convolutional network (GCN) propagates features between sensors. At the bottleneck, LNO combines nearby sensor features at each grid location using distance-based weights.
 
-Training combines reconstruction and source losses with an advection-diffusion residual and a frozen diffusion prior. The residual uses backward time differences, centered spatial differences and replicated boundaries. Set grid spacing, time step and diffusivity in consistent units. Prior pretraining uses training fields, with checkpoint selection on validation data. See [training](train.py) and the [simulation configuration](configs/lift_1pct.args).
+A two-dimensional Mamba scan captures spatial dependencies. A ConvGRU carries the hidden state across frames. The decoder reconstructs the concentration field and predicts source logits for each frame.
+
+The [training objective](train.py) combines concentration and source losses with an advection-diffusion residual and a diffusion prior. The residual uses backward time differences, centered spatial differences and replicated boundary values. A mask excludes source cells. Set the grid spacing, time step and diffusivity in [the configuration](configs/lift_1pct.args) using consistent units.
 
 ## Input Format
 
@@ -57,45 +61,53 @@ Use one HDF5 file per sampling ratio. Each `Sample_*` group (numeric suffix) con
 | `wind_u`, `wind_v` | T each | Wind components |
 | `source_mask` | H x H | Static source mask |
 
-Provide finite values. Use the same concentration scale for readings and targets, fitted on training data only. The diffusion prior expects concentrations in [0, 1]. The loader constructs windows of length `--seq-len` with step `--stride` within each assigned group.
+Use finite values and fit a single concentration scale on the training set. Apply it to both sensor readings and targets across all splits. The diffusion prior expects concentrations in [0, 1].
 
-Use the same `LIFT_SPLIT_POLICY` for pretraining, training and evaluation. [Partitioning](datasets/splits.py) precedes window extraction. Checkpoints store the partition policy, bounds and membership fingerprint.
+The [loader](datasets/splits.py) partitions records before extracting windows of length `--seq-len` at intervals of `--stride` frames. Set `LIFT_SPLIT_POLICY` consistently for pretraining, training and evaluation:
 
-- `temporal` (default): supply integer group attributes `frame_start` and inclusive `frame_end` on a common timeline. Split at 80% and 90% of the frame span. Exclude records crossing a boundary.
+- `temporal` (default): set integer attributes `frame_start` and `frame_end` (inclusive) on a shared timeline. The loader splits the timeline at 80% and 90% of its span and retains records that fall wholly within one interval.
 - `conditions`: supply `split` (train, val or test), `les_run_id`, `inlet_wind_direction_deg` and `friction_velocity_m_s`. Each LES run and each direction/friction-velocity pair must belong to a single split.
 
-See [synthetic records](examples/synthetic_demo.py) for a minimal writer and [preparation](datasets/preparation/) for sparse windows, layouts and grid transformations.
+See the [HDF5 example](examples/synthetic_demo.py) and [data preparation tools](datasets/preparation/) for creating sparse observations, varying sensor layouts and resampling grids.
 
 ## Training
 
-Replace the data path and use a fresh output directory:
+Train LIFT on an HDF5 file and write the run to a new directory:
 
 ```bash
 python -m experiments.simulation.run_lift @configs/lift_1pct.args --data-root data/my_fields.h5 --outdir runs/demo
 ```
 
-The driver fits a shared prior on the first ratio by default. To use an existing prior, specify `--diffusion-checkpoint PATH`. To resume one ratio, also supply `--resume runs/demo/1pct/checkpoints/latest_lift.pth` with the original settings. The example writes `config.json`, `metrics/` and `checkpoints/` under `runs/demo/1pct/`. Request validation plots with `--num-viz-samples N`.
+The driver trains a shared denoiser on concentration fields from the training split of the first sampling ratio. It selects the checkpoint on the validation split and freezes the denoiser during LIFT training.
+
+- Use `--diffusion-checkpoint PATH` to supply a trained prior.
+- To resume a single ratio, pass the same prior and `--resume runs/demo/1pct/checkpoints/latest_lift.pth` with the original settings.
+- The example writes `config.json`, `metrics/` and `checkpoints/` under `runs/demo/1pct/`. Use `--num-viz-samples N` to plot validation windows.
 
 For multiple ratios, replace `--data-root` with `--ratios 1pct 2pct --data-dir data --data-template 'fields_{label}.h5'`. Template fields are `{label}` (literal label), `{ratio}` (decimal points replaced by p) and `{grid_size}`. Use matching record identities across ratios.
 
 ### Measured sensor responses
 
-Provide a JSON layout with your sensor IDs, normalized coordinates, column names and wind calibration. The [example](configs/sensor_layout_example.json) illustrates the schema; create a separate file for your own instruments. Put one CSV or XLSX file per release in a dedicated directory. Choose the number of background rows and observation counts for your data.
+Store one CSV or XLSX file per release in `data/raw/`. Define sensor IDs, normalized coordinates, column names and wind calibration in `configs/my_layout.json` using the [layout schema](configs/sensor_layout_example.json). Set `--baseline-rows` to the number of background samples and `--observed-counts` to the sensor counts to evaluate.
 
 ```bash
 python -m tools.preprocess_sensors --data-root data/raw --layout configs/my_layout.json --baseline-rows 10 --outdir data/prepared
 python -m experiments.real_sensors.run_real_sensor_field_pipeline @configs/real_sensors.args --input data/prepared/sensor_readings.csv --layout configs/my_layout.json --outroot runs/real_sensors/demo
 ```
 
-Whole releases are assigned to splits. The largest absolute background-corrected response in the training releases sets one scale for all sensors and splits. Evaluation measures responses at held-out sensors. Prediction exports, figures and measurement audit files are opt-in.
+The pipeline splits the data by release. It divides all background-corrected readings by the largest absolute response in the training releases. The evaluation compares predictions with measurements at held-out sensors.
 
 ## Evaluation
+
+Evaluate the validation-selected checkpoint on the test split:
 
 ```bash
 python -m evaluation.eval_learned_sparse_mean_std --preset lift --data-root data/my_fields.h5 --checkpoint runs/demo/1pct/checkpoints/best_lift.pth --outdir runs/demo/1pct/metrics/test
 ```
 
-The evaluator checks the checkpoint partition and reports per-window metrics and aggregate means and sample standard deviations. For multiple models use `python -m evaluation.evaluate_manifest` with `--data-root`, `--outdir` and `--manifest` pointing to a CSV with columns `ratio,model,checkpoint` and optional `preset,embed_dim,depth`. Relative checkpoint paths resolve from the CSV directory. [Paired analysis](evaluation/analyze_paired_performance.py) matches windows and uses independent LES runs as the units for inference.
+The evaluator checks the data partition against the checkpoint and reports RMSE, MAE, gradient RMSE and SSIM for each window. The summary gives the mean and sample standard deviation across windows.
+
+For model comparisons, run `python -m evaluation.evaluate_manifest` with `--data-root`, `--outdir` and `--manifest`. The CSV manifest requires `ratio,model,checkpoint` and accepts `preset,embed_dim,depth`. Checkpoint paths are relative to the manifest directory. [Paired analysis](evaluation/analyze_paired_performance.py) matches windows and aggregates differences by LES run.
 
 ## Repository Structure
 
@@ -104,7 +116,7 @@ The evaluator checks the checkpoint partition and reports per-window metrics and
 - `train.py`, `training/`: shared training, losses and model selection.
 - `experiments/`: simulation, baselines, ablations, generalization and sensor response experiments.
 - `evaluation/`, `visualization/`: metrics, paired statistics, timing and plots.
-- `examples/`, `tests/`: functional examples and protocol tests. Run `python -m pytest -q tests` with the test dependencies installed.
+- `examples/`, `tests/`: synthetic inputs and protocol tests. Run `python -m pytest -q tests`.
 
 ## Citation
 

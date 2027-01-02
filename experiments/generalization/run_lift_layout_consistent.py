@@ -1,4 +1,4 @@
-"""Evaluate layout generalization using matched trials and one SD definition."""
+"""Compare sensor layouts across matched seeds and report sample SD across layout means."""
 from __future__ import annotations
 
 import argparse

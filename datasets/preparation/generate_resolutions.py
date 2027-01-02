@@ -104,7 +104,7 @@ def create_dataset(
             target.attrs["source_grid_size"] = int(source_size)
             target.attrs["total_samples"] = int(len(keys))
             target.attrs["source_dataset"] = source_link(source_path, output_path)
-            # Resolution transfer fixes the physical observations, not the sampling fraction.
+            # Fixed sensor counts give different sampling fractions at each grid resolution.
             for attr in ("sparsity_ratio", "sparsity_ratio_percent"):
                 if attr in target.attrs:
                     target.attrs[f"source_{attr}"] = target.attrs[attr]

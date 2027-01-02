@@ -1,4 +1,4 @@
-"""Exercise data preparation and fixed-checkpoint protocols without model training."""
+"""Test data preparation and generalization with fixed checkpoints."""
 import subprocess
 import sys
 from pathlib import Path

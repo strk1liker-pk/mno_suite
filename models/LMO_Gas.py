@@ -1,4 +1,4 @@
-"""LMO gas-field adapter using convolution and scanning without MRI data consistency."""
+"""Adapt LMO's convolution and scan blocks to gas concentration fields."""
 
 from __future__ import annotations
 import sys
@@ -26,7 +26,7 @@ except Exception as e:
 
 class _LMOBlock_NoDC(nn.Module):
     """
-    Residual convolution and scanning without the MRI data-consistency step.
+    Apply convolution and scanning in a residual block. The gas adapter omits the MRI data-consistency step.
     """
     def __init__(self, num_channels: int, conv_size: int, conv_mode: str = "orignal_dinner"):
         super().__init__()

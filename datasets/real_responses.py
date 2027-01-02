@@ -10,12 +10,12 @@ from pathlib import Path
 def load_layout(path, *, allow_example=False):
     """Coordinates are normalized Cartesian (x, y), with origin at bottom left."""
     if path is None:
-        raise ValueError("Specify --layout with your own sensor layout JSON.")
+        raise ValueError("Specify the sensor layout with --layout PATH.")
     config = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     if not isinstance(config, dict):
         raise ValueError("Expected a JSON object for the sensor layout")
     if config.get("example_only", False) is not False and not allow_example:
-        raise ValueError("The example layout is for interface tests only. Supply your own --layout.")
+        raise ValueError("Expected a release layout for --layout, got the example for interface tests.")
     sensors = config.get("sensors")
     if not isinstance(sensors, list) or len(sensors) < 2:
         raise ValueError("Provide at least two sensors in the layout")
@@ -40,7 +40,7 @@ def sensor_ids(layout):
 
 
 def fresh_output(path):
-    """Do not merge experimental products into an existing run."""
+    """Create the run directory or check that it is empty."""
     path.mkdir(parents=True, exist_ok=True)
     if any(path.iterdir()):
         raise FileExistsError(f"Choose an empty output directory: {path}")

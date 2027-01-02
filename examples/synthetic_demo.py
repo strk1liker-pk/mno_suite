@@ -1,4 +1,4 @@
-"""Exercise sparse reconstruction with temporary, synthetic HDF5 records."""
+"""Run sparse reconstruction on synthetic HDF5 sequences."""
 
 import argparse
 import math

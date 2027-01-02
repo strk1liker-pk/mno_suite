@@ -60,14 +60,14 @@ def flops_selective_scan_ref(B=1, L=256, D=768, N=16, with_D=True, with_Z=False,
         optim = np.einsum_path(equation, *np_arrs, optimize="optimal")[1]
         for line in optim.split("\n"):
             if "optimized flop" in line.lower():
-                # divided by 2 because we count MAC (multiply-add counted as one flop)
+                # Count each multiply-add pair as one MAC.
                 flop = float(np.floor(float(line.split(":")[-1]) / 2))
                 return flop
 
 
     assert not with_complex
 
-    flops = 0 # below code flops = 0
+    flops = 0
     if False:
         ...
         """
@@ -249,7 +249,7 @@ class SS2D(nn.Module):
         half_width_mult = 0.8
         self.in_cutoff  = self.in_size / cutoff_den
         self.in_halfwidth = half_width_mult*self.in_size - self.in_size / cutoff_den
-        self.act = LReLu(in_channels           = self.d_inner, #In _channels is not used in these settings
+        self.act = LReLu(in_channels           = self.d_inner,
                          out_channels          = self.d_inner,
                          in_size               = self.in_size,
                          out_size              = self.in_size,
@@ -314,7 +314,7 @@ class SS2D(nn.Module):
         inv_dt = dt + torch.log(-torch.expm1(-dt))
         with torch.no_grad():
             dt_proj.bias.copy_(inv_dt)
-        # Our initialization would set all Linear.bias to zero, need to mark this one as _no_reinit
+        # Preserve the inverse-softplus initialization when resetting linear biases.
         dt_proj.bias._no_reinit = True
 
         return dt_proj
@@ -437,17 +437,7 @@ class VSSBlock(nn.Module):
         return x
 
 class VSSLayer(nn.Module):
-    """ A basic Swin Transformer layer for one stage.
-    Args:
-        dim (int): Number of input channels.
-        depth (int): Number of blocks.
-        drop (float, optional): Dropout rate. Default: 0.0
-        attn_drop (float, optional): Attention dropout rate. Default: 0.0
-        drop_path (float | tuple[float], optional): Stochastic depth rate. Default: 0.0
-        norm_layer (nn.Module, optional): Normalization layer. Default: nn.LayerNorm
-        downsample (nn.Module | None, optional): Downsample layer at the end of the layer. Default: None
-        use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False.
-    """
+    """Apply spatial state-space blocks, then downsample the feature grid if configured."""
 
     def __init__(
         self,
@@ -481,11 +471,12 @@ class VSSLayer(nn.Module):
             )
             for i in range(depth)])
 
-        if True: # is this really applied? Yes, but been overriden later in VSSM!
+        if True:
             def _init_weights(module: nn.Module):
                 for name, p in module.named_parameters():
                     if name in ["out_proj.weight"]:
-                        p = p.clone().detach_() # fake init, just to keep the seed ....
+                        # Draw on a copy to preserve the RNG sequence and the projection weights.
+                        p = p.clone().detach_()
                         nn.init.kaiming_uniform_(p, a=math.sqrt(5))
             self.apply(_init_weights)
 
@@ -509,17 +500,7 @@ class VSSLayer(nn.Module):
         return x
 
 class VSSLayer_up(nn.Module):
-    """ A basic Swin Transformer layer for one stage.
-    Args:
-        dim (int): Number of input channels.
-        depth (int): Number of blocks.
-        drop (float, optional): Dropout rate. Default: 0.0
-        attn_drop (float, optional): Attention dropout rate. Default: 0.0
-        drop_path (float | tuple[float], optional): Stochastic depth rate. Default: 0.0
-        norm_layer (nn.Module, optional): Normalization layer. Default: nn.LayerNorm
-        downsample (nn.Module | None, optional): Downsample layer at the end of the layer. Default: None
-        use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False.
-    """
+    """Upsample the decoder grid, add the skip features and apply spatial state-space blocks."""
 
     def __init__(
         self,
@@ -553,11 +534,12 @@ class VSSLayer_up(nn.Module):
             )
             for i in range(depth)])
 
-        if True: # is this really applied? Yes, but been overriden later in VSSM!
+        if True:
             def _init_weights(module: nn.Module):
                 for name, p in module.named_parameters():
                     if name in ["out_proj.weight"]:
-                        p = p.clone().detach_() # fake init, just to keep the seed ....
+                        # Draw on a copy to preserve the RNG sequence and the projection weights.
+                        p = p.clone().detach_()
                         nn.init.kaiming_uniform_(p, a=math.sqrt(5))
             self.apply(_init_weights)
 
@@ -583,10 +565,6 @@ class VSSLayer_up(nn.Module):
                 x = blk(x)
         return x
 
-# dims=[8, 16, 32, 64], dims_decoder=[64, 32, 16, 8]
-# dims=[16, 32, 64, 128], dims_decoder=[128, 64, 32, 16]
-# dims=[32, 64, 128, 256], dims_decoder=[256, 128, 64, 32]
-# dims=[48, 96, 192, 384], dims_decoder=[384, 192, 96, 48]
 
 class MambaNO(nn.Module):
     def __init__(self,

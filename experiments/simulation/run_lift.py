@@ -70,7 +70,7 @@ def prepare_diffusion_prior(args, files):
 
     if not torch.cuda.is_available():
         raise RuntimeError("LIFT training requires a CUDA device. Use examples.synthetic_demo for CPU checks.")
-    # Ensure the backbone is available before spending time fitting the prior.
+    # Check backbone dependencies before fitting the prior.
     try:
         import_module("MambaNOModule_gas")
     except ImportError as exc:
@@ -151,7 +151,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--diff-weight", type=float, default=0.02)
     parser.add_argument("--diff-start-epoch", type=int, default=20)
     parser.add_argument("--diff-warmup-epochs", type=int, default=10)
-    parser.add_argument("--diffusion-checkpoint", type=Path, help="Use this trained prior instead of fitting one")
+    parser.add_argument("--diffusion-checkpoint", type=Path, help="Load a pretrained denoiser from this checkpoint")
     parser.add_argument("--prior-ratio", help="Pretrain on this selected ratio (default: first)")
     parser.add_argument("--diffusion-epochs", type=int, default=120)
     parser.add_argument("--diffusion-batch-size", type=int, default=8)

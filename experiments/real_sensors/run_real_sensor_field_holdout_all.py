@@ -291,7 +291,7 @@ def main() -> None:
     )
     write_csv(args.outdir / "paper_mean_std.csv", paper_rows)
     print(f"\n[Done] raw={args.outdir / 'all_summary.csv'}", flush=True)
-    print(f"[Done] paper={args.outdir / 'paper_mean_std.csv'}", flush=True)
+    print(f"[Done] summary={args.outdir / 'paper_mean_std.csv'}", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Summarize variation across windows and releases from explicitly saved predictions."""
+"""Summarize held-out sensor errors by window and by release."""
 import argparse
 import csv
 import hashlib
@@ -71,7 +71,7 @@ def write_table(path, rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--run-root', type=Path, required=True, help='Run matrix with explicitly saved predictions')
+    parser.add_argument('--run-root', type=Path, required=True, help='Run directory containing predictions from --save-predictions')
     parser.add_argument('--outdir', type=Path)
     parser.add_argument('--models', default='lift,lmo,recfno,resnet')
     parser.add_argument('--observed-counts', default='8,5,3')
@@ -132,7 +132,7 @@ def main():
     for filename, rows in [('window_metrics.csv',all_windows),('experiment_metrics.csv',all_experiments),
         ('test_window_mean_std.csv',window_summary),('test_experiment_mean_std.csv',experiment_summary),('source_audit.csv',audit)]:
         write_table(out/filename, rows)
-    print(f'[Done] {out.resolve()}\nstd describes test-unit variation, not training-seed stability. Undefined Pearson counts are recorded.')
+    print(f'[Done] {out.resolve()}\nEach summary reports sample SD across windows or releases and counts undefined Pearson correlations.')
 
 
 if __name__ == '__main__':

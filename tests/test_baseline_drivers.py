@@ -1,4 +1,4 @@
-"""Exercise experiment planning and failure paths without starting training."""
+"""Test baseline commands, checkpoint selection and failure handling."""
 
 import csv
 import subprocess

@@ -40,7 +40,7 @@ def sparse_values(full_concentration, coords, seed, noise_rel, noise_abs):
 
 @contextmanager
 def new_dataset(path: Path):
-    """Publish a complete file without replacing a previous or concurrent run."""
+    """Link the completed HDF5 file to a new output path."""
     if path.exists():
         raise FileExistsError(f"Choose a new output path: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)

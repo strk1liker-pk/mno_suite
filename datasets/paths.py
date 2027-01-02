@@ -1,4 +1,4 @@
-"""Resolve explicitly selected simulation inputs without searching for files."""
+"""Resolve simulation inputs from a file path or sampling-ratio template."""
 
 from pathlib import Path
 from string import Formatter

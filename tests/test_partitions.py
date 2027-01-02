@@ -1,4 +1,4 @@
-"""Small synthetic HDF5 records exercise the public loader without research data."""
+"""Test simulation partitions using synthetic HDF5 records."""
 from unittest.mock import patch
 
 import h5py

@@ -997,7 +997,7 @@ def main():
     p.add_argument("--metrics-dir", help="Log directory for this run")
     p.add_argument("--checkpoint-dir", help="Defaults to <outdir>/checkpoints")
     p.add_argument("--init-checkpoint", type=str, default=None,
-                   help="Initialize model weights without restoring optimizer state.")
+                   help="Load model weights and initialize a new optimizer.")
     p.add_argument("--resume", type=str, default=None,
                    help="Restore training state from the latest checkpoint.")
     p.add_argument("--supervise-src", action="store_true")
@@ -1065,7 +1065,7 @@ def main():
     p.add_argument("--early-stop-start-epoch", type=int, default=1,
                    help="First epoch eligible for early stopping.")
     p.add_argument("--skip-final-test", action="store_true",
-                   help="End after validation without evaluating the test split.")
+                   help="Stop after validation.")
     p.add_argument("--no-amp", action="store_true")
     p.add_argument("--obs-val-dim", type=int, default=3)
     p.add_argument("--seed", type=int, default=42)
@@ -1526,10 +1526,10 @@ def main():
                 break
 
         if args.skip_final_test:
-            print("\n[Calibration] Test evaluation disabled.")
+            print("\n[Done] Stopped after validation (--skip-final-test).")
             return
 
-        # Evaluate only the validation-selected checkpoint.
+        # Evaluate the checkpoint selected on the validation split.
         if not ckpt_best.is_file():
             raise FileNotFoundError(f"No validation-selected checkpoint: {ckpt_best}")
         state = torch.load(ckpt_best, map_location=device)

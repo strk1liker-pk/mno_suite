@@ -284,7 +284,7 @@ def main():
             args.outdir / "paper_mean_std.csv",
             paper_rows(aggregate_rows, seeds, mask_seeds),
         )
-        print(f"[Paper] {args.outdir / 'paper_mean_std.csv'}")
+        print(f"[Summary] {args.outdir / 'paper_mean_std.csv'}")
         return
 
     all_rows = []

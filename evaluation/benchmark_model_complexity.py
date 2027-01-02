@@ -297,7 +297,7 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 def write_markdown(path: Path, rows: list[dict[str, Any]]) -> None:
-    """Write the compact paper-facing table while leaving coverage details in CSV."""
+    """Summarize model size, operation counts and latency per input window."""
     lines = [
         "| Method | Params (M) | FLOPs (G) | Mean latency (ms) | P95 (ms) | Output fields | Coverage |",
         "|---|---:|---:|---:|---:|---:|---|",
@@ -372,7 +372,7 @@ def benchmark_standard(
                         "params_percent": 100.0 * params[name] / total_params,
                         "major_operator_macs_g": macs[name] / 1e9,
                         "major_operator_macs_percent": 100.0 * macs[name] / max(1, sum(macs.values())),
-                        "coverage_note": "Major Conv/Linear MACs plus selective scan and dense fusion; not complete module FLOPs",
+                        "coverage_note": "MAC estimates for convolution, linear layers, selective scan and dense fusion",
                     })
         except Exception as error:
             message = f"{spec.name}: {type(error).__name__}: {error}"
@@ -420,7 +420,7 @@ def benchmark_dmpigcn(args: argparse.Namespace, device: torch.device) -> dict[st
         coverage, uncovered = coverage_note("DM-PIGCN", missing_events, 0)
         return {
             "method": "DM-PIGCN",
-            "input_output_scope": "7-history graph window -> 1 reconstructed target field",
+            "input_output_scope": "1 graph sample (history set by model configuration) -> 1 reconstructed target field",
             "output_fields": 1,
             "total_params_m": total_params / 1e6,
             "trainable_params_m": trainable_params / 1e6,
@@ -509,13 +509,13 @@ def main() -> None:
         "grid": [args.grid_size, args.grid_size],
         "warmup": args.warmup,
         "measured_repetitions": args.repeats,
-        "timed_scope": "model forward only; data loading and input assembly excluded",
+        "timed_scope": "Model forward pass, from assembled inputs on the device to reconstructed fields",
         "flops_definition": "FLOPs; multiply and add are counted as two operations",
         "profiler_scope_note": (
-            "torch.profiler.with_flops covers supported Conv/Linear/MatMul-style ATen operators; "
-            "elementwise activations, normalization, interpolation and listed custom kernels are not complete"
+            "The profiler counts supported convolution, linear and matrix multiplication operators. "
+            "Counts are partial for activations, normalization, interpolation and the listed custom kernels."
         ),
-        "lift_online_scope": "frozen diffusion prior excluded because it is not called by LIFT.forward",
+        "lift_online_scope": "LIFT.forward reconstructs the field. The frozen denoiser supplies the training loss.",
     }
     (outdir / "benchmark_environment.json").write_text(
         json.dumps(environment, ensure_ascii=False, indent=2), encoding="utf-8"

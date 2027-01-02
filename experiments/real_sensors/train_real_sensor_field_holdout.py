@@ -595,7 +595,7 @@ def train(args: argparse.Namespace) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Evaluate field reconstruction at held-out sensors."
+        description="Evaluate reconstructed responses at held-out sensors."
     )
     parser.add_argument("--input", "--data-root", type=Path, required=True)
     parser.add_argument("--layout", type=Path, required=True)

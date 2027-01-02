@@ -12,7 +12,7 @@ def split_policy():
 
 
 def sample_keys(reader):
-    """Map actual numeric sample IDs to keys, without guessing padding or wrapping."""
+    """Map numeric sample IDs to HDF5 group names."""
     keys = {}
     for key in reader:
         if not key.startswith("Sample_"):
@@ -55,7 +55,7 @@ def _temporal_splits(reader, keys):
             parts["validation"].append(idx)
         elif val_end <= start:
             parts["test"].append(idx)
-        # Windows spanning a boundary are deliberately excluded, not reassigned.
+        # Keep records that fit entirely within a single time interval.
     if not all(parts.values()):
         raise ValueError("Temporal split leaves an empty partition; check frame coverage")
     return parts, (first, train_end, val_end, first + span), intervals
@@ -105,10 +105,10 @@ def partition_samples(reader, keys, policy, training_samples=0):
         raise ValueError(f"Unknown split policy {policy!r}; use temporal or conditions")
     if not all(parts.values()):
         raise ValueError(f"{policy} split leaves an empty partition")
-    # Match membership across layouts and sampling ratios without hashing the observations.
+    # Hash record identities so layouts and sampling ratios can share a partition.
     members = [(split, keys[idx], identities.get(idx)) for split, ids in parts.items() for idx in ids]
     signature = hashlib.sha256(json.dumps(members, separators=(",", ":")).encode()).hexdigest()
-    # A smaller training budget must never move validation or test records.
+    # Apply the training cap after assigning all three splits.
     if training_samples is not None and training_samples < 0:
         raise ValueError("training_samples must be nonnegative")
     if training_samples is not None and training_samples > 0:
@@ -117,7 +117,7 @@ def partition_samples(reader, keys, policy, training_samples=0):
 
 
 def read_partition(path):
-    """Read the same split metadata used by the loader without loading tensors."""
+    """Read partition metadata from the HDF5 record index."""
     import h5py
 
     with h5py.File(path, "r") as reader:

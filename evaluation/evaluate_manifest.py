@@ -1,4 +1,4 @@
-"""Evaluate explicitly listed checkpoints on a common reconstruction protocol."""
+"""Evaluate checkpoints from a CSV manifest using a common reconstruction protocol."""
 
 import argparse
 import csv

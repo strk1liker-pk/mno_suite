@@ -1876,7 +1876,7 @@ def main() -> None:
         "--temporal-overlay-sensors",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Overlay sensors on every prediction panel; disabled by default to avoid occlusion.",
+        help="Overlay sensors on every prediction panel.",
     )
     core = {"Ours": "mambano", "LMO": "lmo", "PINN": "pinn", "RecFNO": "recfno", "LSTM": "lstm"}
     parser.add_argument("--ours-ckpt", "--lift-ckpt", type=Path)

@@ -53,7 +53,7 @@ class CNOBlock(nn.Module):
         self.batch_norm = batch_norm
 
         # ---------- Filter properties -----------
-        self.citically_sampled = False  # We use w_c = s/2.0001 --> NOT critically sampled
+        self.citically_sampled = False  # The default cutoff is just below the Nyquist frequency.
 
         if cutoff_den == 2.0:
             self.citically_sampled = True
@@ -65,8 +65,7 @@ class CNOBlock(nn.Module):
 
         # -----------------------------------------
 
-        # We apply Conv -> BN (optional) -> Activation
-        # Up/Downsampling happens inside Activation
+        # The filtered activation changes resolution after convolution and normalization.
 
         pad = (self.conv_kernel - 1) // 2
         self.convolution = torch.nn.Conv2d(in_channels=self.in_channels, out_channels=self.out_channels,
@@ -77,7 +76,7 @@ class CNOBlock(nn.Module):
             self.batch_norm = nn.BatchNorm2d(self.out_channels)
 
         if activation == "cno_lrelu":
-            self.activation = LReLu(in_channels=self.in_channels,  # In _channels is not used in these settings
+            self.activation = LReLu(in_channels=self.in_channels,
                                     out_channels=self.out_channels,
                                     in_size=self.in_size,
                                     out_size=self.out_size,
@@ -92,14 +91,14 @@ class CNOBlock(nn.Module):
                                     is_critically_sampled=self.citically_sampled,
                                     use_radial_filters=False)
         elif activation == "cno_lrelu_torch":
-            self.activation = LReLu_torch(in_channels=self.out_channels,  # In _channels is not used in these settings
+            self.activation = LReLu_torch(in_channels=self.out_channels,
                                           out_channels=self.out_channels,
                                           in_size=self.in_size,
                                           out_size=self.out_size,
                                           in_sampling_rate=self.in_size,
                                           out_sampling_rate=self.out_size)
         elif activation == "lrelu":
-            self.activation = LReLu_regular(in_channels=self.in_channels,  # In _channels is not used in these settings
+            self.activation = LReLu_regular(in_channels=self.in_channels,
                                             out_channels=self.out_channels,
                                             in_size=self.in_size,
                                             out_size=self.out_size,
@@ -173,7 +172,7 @@ class LiftProjectBlock(nn.Module):
 
 # ------------------------------------------------------------------------------
 
-# Residual Block containts:
+# Residual block:
 # Convolution -> BN -> Activation -> Convolution -> BN -> SKIP CONNECTION
 
 class ResidualBlock(nn.Module):
@@ -197,7 +196,7 @@ class ResidualBlock(nn.Module):
         self.batch_norm = batch_norm
 
         # ---------- Filter properties -----------
-        self.citically_sampled = False  # We use w_c = s/2.0001 --> NOT critically sampled
+        self.citically_sampled = False  # The default cutoff is just below the Nyquist frequency.
 
         if cutoff_den == 2.0:
             self.citically_sampled = True
@@ -220,7 +219,7 @@ class ResidualBlock(nn.Module):
 
         if activation == "cno_lrelu":
 
-            self.activation = LReLu(in_channels=self.channels,  # In _channels is not used in these settings
+            self.activation = LReLu(in_channels=self.channels,
                                     out_channels=self.channels,
                                     in_size=self.size,
                                     out_size=self.size,
@@ -236,7 +235,7 @@ class ResidualBlock(nn.Module):
                                     use_radial_filters=False)
 
         elif activation == "cno_lrelu_torch":
-            self.activation = LReLu_torch(in_channels=self.channels,  # In _channels is not used in these settings
+            self.activation = LReLu_torch(in_channels=self.channels,
                                           out_channels=self.channels,
                                           in_size=self.size,
                                           out_size=self.size,
@@ -244,7 +243,7 @@ class ResidualBlock(nn.Module):
                                           out_sampling_rate=self.size)
         elif activation == "lrelu":
 
-            self.activation = LReLu_regular(in_channels=self.channels,  # In _channels is not used in these settings
+            self.activation = LReLu_regular(in_channels=self.channels,
                                             out_channels=self.channels,
                                             in_size=self.size,
                                             out_size=self.size,
@@ -275,53 +274,43 @@ class CNO(nn.Module):
                  N_layers,  # Number of (D) or (U) blocks in the network
                  N_res=1,  # Number of (R) blocks per level (except the neck)
                  N_res_neck=6,  # Number of (R) blocks in the neck
-                 channel_multiplier=32,  # How the number of channels evolve?
+                 channel_multiplier=32,
                  conv_kernel=3,  # Size of all the kernels
-                 cutoff_den=2.0001,  # Filter property 1.
-                 filter_size=6,  # Filter property 2.
-                 lrelu_upsampling=2,  # Filter property 3.
-                 half_width_mult=0.8,  # Filter property 4.
-                 radial=False,  # Filter property 5. Is filter radial?
-                 batch_norm=True,  # Add BN? We do not add BN in lifting/projection layer
+                 cutoff_den=2.0001,
+                 filter_size=6,
+                 lrelu_upsampling=2,
+                 half_width_mult=0.8,
+                 radial=False,
+                 batch_norm=True,
                  out_dim=1,  # Target dimension
-                 out_size=1,  # If out_size is 1, Then out_size = in_size. Else must be int
-                 expand_input=False,  # Start with original in_size, or expand it (pad zeros in the spectrum)
+                 out_size=1,  # 1 selects the input resolution.
+                 expand_input=False,
                  latent_lift_proj_dim=64,  # Intermediate latent dimension in the lifting/projection layer
-                 add_inv=True,  # Add invariant block (I) after the intermediate connections?
+                 add_inv=True,  # Apply invariant blocks in the decoder.
                  activation='cno_lrelu'  # Activation function can be 'cno_lrelu' or 'lrelu'
                  ):
 
         super(CNO, self).__init__()
 
-        ###################### Define the parameters & specifications #################################################
-
-        # Number od (D) & (U) Blocks
         self.N_layers = int(N_layers)
 
-        # Input is lifted to the half on channel_multiplier dimension
         self.lift_dim = channel_multiplier // 2
         self.out_dim = out_dim
 
-        # Should we add invariant layers in the decoder?
         self.add_inv = add_inv
 
-        # The growth of the channels : d_e parametee
         self.channel_multiplier = channel_multiplier
 
-        # Is the filter radial? We always use NOT radial
         if radial == 0:
             self.radial = False
         else:
             self.radial = True
 
-        ###################### Define evolution of the number features ################################################
-
-        # How the features in Encoder evolve (number of features)
+        # Channel counts at successive encoder and decoder levels.
         self.encoder_features = [self.lift_dim]
         for i in range(self.N_layers):
             self.encoder_features.append(2 ** i * self.channel_multiplier)
 
-        # How the features in Decoder evolve (number of features)
         self.decoder_features_in = self.encoder_features[1:]
         self.decoder_features_in.reverse()
         self.decoder_features_out = self.encoder_features[:-1]
@@ -336,21 +325,21 @@ class CNO(nn.Module):
         ###################### Define evolution of sampling rates #####################################################
 
         if not expand_input:
-            latent_size = in_size  # No change in in_size
+            latent_size = in_size
         else:
             down_exponent = 2 ** N_layers
-            latent_size = in_size - (in_size % down_exponent) + down_exponent  # Jump from 64 to 72, for example
+            latent_size = in_size - (in_size % down_exponent) + down_exponent
 
-        # Are inputs and outputs of the same size? If not, how should the size of the decoder evolve?
+        # Determine decoder resolutions from the requested output size.
         if out_size == 1:
             latent_size_out = latent_size
         else:
             if not expand_input:
-                latent_size_out = out_size  # No change in in_size
+                latent_size_out = out_size
             else:
                 down_exponent = 2 ** N_layers
                 latent_size_out = out_size - (
-                            out_size % down_exponent) + down_exponent  # Jump from 64 to 72, for example
+                            out_size % down_exponent) + down_exponent
 
         self.encoder_sizes = []
         self.decoder_sizes = []
@@ -407,8 +396,7 @@ class CNO(nn.Module):
                                                 activation=activation))
                                       for i in range(self.N_layers)])
 
-        # After the ResNets are executed, the sizes of encoder and decoder might not match (if out_size>1)
-        # We must ensure that the sizes are the same, by aplying CNO Blocks
+        # Resample skip features to the corresponding decoder resolution.
         self.ED_expansion = nn.ModuleList([(CNOBlock(in_channels=self.encoder_features[i],
                                                      out_channels=self.encoder_features[i],
                                                      in_size=self.encoder_sizes[i],
@@ -450,14 +438,6 @@ class CNO(nn.Module):
                                                     batch_norm=batch_norm,
                                                     activation=activation))
                                           for i in range(self.N_layers + 1)])
-
-        ####################### Define ResNets Blocks ################################################################
-
-        # Here, we define ResNet Blocks.
-        # We also define the BatchNorm layers applied BEFORE the ResNet blocks
-
-        # Operator UNet:
-        # Outputs of the middle networks are patched (or padded) to corresponding sets of feature maps in the decoder
 
         self.res_nets = []
         self.N_res = int(N_res)

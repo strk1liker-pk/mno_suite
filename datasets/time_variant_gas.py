@@ -54,7 +54,7 @@ class TimeVariantGasDataset(Dataset):
             obs = torch.as_tensor(f["dynamic_probes"][sample_idx, t_idx], dtype=torch.float32)
         if not torch.isfinite(obs).all() or not torch.isfinite(fields).all():
             raise ValueError(f"Nonfinite field or probe at sample {sample_idx}")
-        # Average colocated probes; the static concentration is only a target.
+        # Average colocated probe readings for the input grid. The static field is the target.
         count = torch.bincount(self.pixels, minlength=fields[0].numel())
         total = fields.new_zeros(count.shape).scatter_add_(0, self.pixels, obs[:, 0])
         sparse = (total / count.clamp_min(1)).view_as(fields[0])

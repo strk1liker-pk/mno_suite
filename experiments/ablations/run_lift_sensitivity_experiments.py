@@ -277,7 +277,7 @@ def build_experiments(args: argparse.Namespace) -> list[Experiment]:
 
 
 def prepare_prior(args: argparse.Namespace) -> dict[int, dict[str, float]]:
-    """Use only requested snapshots, with metrics from their own checkpoint metadata."""
+    """Read prior metrics from each requested epoch checkpoint."""
     epochs = parse_int_list(args.prior_epochs)
     if not args.prior_snapshots:
         latest_path = args.prior_outdir / "latest_diffusion_prior_sensitivity.pth"
@@ -447,7 +447,7 @@ def summarize(args: argparse.Namespace, experiments: list[Experiment], prior_qua
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="LIFT loss-weight and diffusion-prior-quality sensitivity runner.")
+    parser = argparse.ArgumentParser(description="Measure how loss weights and diffusion checkpoint selection affect reconstruction.")
     parser.add_argument("--stages", nargs="+", choices=["weights", "prior-quality"], default=["weights", "prior-quality"])
     parser.add_argument(
         "--weight-families",
@@ -464,7 +464,7 @@ def main() -> None:
     parser.add_argument("--diffusion-checkpoint", type=Path, help="Frozen prior for the loss-weight sweep.")
     prior = parser.add_mutually_exclusive_group()
     prior.add_argument("--prior-outdir", type=Path, help="Output directory for prior training.")
-    prior.add_argument("--prior-snapshots", type=Path, help="Use verified epoch checkpoints instead of training a prior.")
+    prior.add_argument("--prior-snapshots", type=Path, help="Load prior checkpoints for the selected epochs.")
     parser.add_argument("--multipliers", default="0,0.1,0.5,1,2,10,100")
     parser.add_argument("--prior-epochs", default="5,20,40,80,120")
     parser.add_argument("--prior-eval-timesteps", default="10,50,100,200,300")

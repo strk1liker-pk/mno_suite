@@ -370,7 +370,7 @@ def main() -> None:
     parser.add_argument("--outdir", default="runs/visualization/evolution")
     parser.add_argument("--filename", default="ground_truth_evolution")
     parser.add_argument("--audit-csv", action="store_true", help="Save statistics of the selected target fields.")
-    parser.add_argument("--sample-id", type=int, help="Plot just one record, using local frame indices.")
+    parser.add_argument("--sample-id", type=int, help="Select a record and use its local frame indices.")
     parser.add_argument("--mask-id", type=int)
     parser.add_argument("--run-id", help="Select one LES run when assembling adjacent windows.")
     parser.add_argument(
@@ -413,7 +413,7 @@ def main() -> None:
         "--output-format",
         choices=["pdf", "png", "both"],
         default="pdf",
-        help="Figure output format. The default writes only the PDF file.",
+        help="Figure format (default: PDF).",
     )
     parser.add_argument(
         "--show-frame-labels",

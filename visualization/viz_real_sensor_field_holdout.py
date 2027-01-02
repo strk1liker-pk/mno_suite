@@ -201,7 +201,7 @@ def report_reference_metrics(input_csv, selected_rows, outdir):
             **{m: float(row[f'test_{m}']) for m in ('mae', 'rmse', 'pearson')},
             rmse_gain_vs_best_simple=reference_rmse-float(row['test_rmse'])))
     write_csv(outdir / f'reference_metrics_obs{args["observed_count"]}.csv', report)
-    print(f'[Reference] obs{args["observed_count"]}: saved observed-mean/point-IDW comparison; no additional training', flush=True)
+    print(f'[Reference] obs{args["observed_count"]}: saved observed-mean and point-IDW metrics', flush=True)
 
 
 def plot_comparison(results: list[dict], outdir: Path, sample_index: int, *, save_audit=False) -> None:
