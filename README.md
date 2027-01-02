@@ -88,11 +88,13 @@ For multiple ratios, replace `--data-root` with `--ratios 1pct 2pct --data-dir d
 
 ### Measured sensor responses
 
-Store one CSV or XLSX file per release in `data/raw/`. Define sensor IDs, normalized coordinates, column names and wind calibration in `configs/my_layout.json` using the [layout schema](configs/sensor_layout_example.json). Set `--baseline-rows` to the number of background samples and `--observed-counts` to the sensor counts to evaluate.
+Copy the [layout template](configs/sensor_layout_example.json) to `configs/sensor_layout_local.json`. Fill in your sensor IDs, normalized coordinates, column names and wind calibration, then remove `example_only` from the copy.
+
+The default split needs at least three independent releases, each in a separate CSV or XLSX file in `data/raw/`. The three-sensor example uses 10 background readings followed by at least 8 measurements per release.
 
 ```bash
-python -m tools.preprocess_sensors --data-root data/raw --layout configs/my_layout.json --baseline-rows 10 --outdir data/prepared
-python -m experiments.real_sensors.run_real_sensor_field_pipeline @configs/real_sensors.args --input data/prepared/sensor_readings.csv --layout configs/my_layout.json --outroot runs/real_sensors/demo
+python -m tools.preprocess_sensors --data-root data/raw --layout configs/sensor_layout_local.json --baseline-rows 10 --outdir data/prepared
+python -m experiments.real_sensors.run_real_sensor_field_pipeline @configs/real_sensors.args --input data/prepared/sensor_readings.csv --layout configs/sensor_layout_local.json --observed-counts 2,1 --outroot runs/real_sensors/demo
 ```
 
 The pipeline splits the data by release. It divides all background-corrected readings by the largest absolute response in the training releases. The evaluation compares predictions with measurements at held-out sensors.

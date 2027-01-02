@@ -67,6 +67,19 @@ def prepare_diffusion_prior(args, files):
         return require_file(args.diffusion_checkpoint)
     source = require_file(files[args.prior_ratio or args.ratios[0]])
     import torch
+    from datasets.gas import GasDataset
+    from train import check_selection_targets
+
+    # Check every requested ratio before fitting the shared prior.
+    for path in files.values():
+        validation = GasDataset(
+            which="validation", data_root=path, s=args.grid_size, training_samples=args.training_samples,
+            return_sequence=True, seq_len=args.seq_len, window_stride=args.stride,
+        )
+        try:
+            check_selection_targets(validation, args)
+        finally:
+            validation.reader.close()
 
     if not torch.cuda.is_available():
         raise RuntimeError("LIFT training requires a CUDA device. Use examples.synthetic_demo for CPU checks.")

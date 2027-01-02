@@ -963,6 +963,35 @@ def evaluate(model, loader, device, amp: AmpHelper, show_progress: bool = False,
            "src": (avg(losses_s), avg(dists_s))}
     return out["src"] if eval_head == "src" else out["c"]
 
+def check_selection_targets(dataset, args):
+    """Check the mask used by checkpoint selection on the validation windows."""
+    if args.best_metric == "high_rmse":
+        option, threshold = "--high-threshold", args.high_threshold
+    elif args.best_metric == "active_rmse" or (
+        args.best_metric == "quality" and args.quality_active_weight > 0
+    ):
+        option, threshold = "--active-threshold", args.active_threshold
+    else:
+        return
+
+    if not math.isfinite(threshold):
+        raise ValueError(f"{option} must be finite")
+    # Index the dataset directly so the preflight does not advance the sampler RNG.
+    maximum = -math.inf
+    for i in range(len(dataset)):
+        peak = dataset[i][0].amax()
+        if peak > threshold:
+            return
+        maximum = max(maximum, peak.item())
+
+    raise ValueError(
+        f"{dataset.data_root}: --best-metric {args.best_metric} requires a validation "
+        f"concentration strictly above {option} {threshold:g} (maximum: {maximum:.7g}). "
+        "Check the concentration scale and threshold, or use --best-metric rmse "
+        "to select checkpoints by whole-field RMSE."
+    )
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--algo", type=str, required=True,
@@ -1106,6 +1135,7 @@ def main():
         stride=args.stride,
         seq_len=args.seq_len
     )
+    check_selection_targets(val_loader.dataset, args)
     data_partition = train_loader.dataset.data_partition
     print(f"[Data] partition={data_partition}")
     print(f"[Data] train={len(train_loader.dataset)} val={len(val_loader.dataset)} test={len(test_loader.dataset)} | "

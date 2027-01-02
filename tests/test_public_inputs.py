@@ -53,6 +53,60 @@ def test_manifest_uses_explicit_paths_and_reports_missing_files(tmp_path, capsys
     assert not output.exists()
 
 
+def test_empty_validation_mask_stops_before_training_or_prior(tmp_path, monkeypatch):
+    import train
+    from experiments.simulation import run_lift
+
+    data = tmp_path / "low.h5"
+    write_examples(data, 32)
+    monkeypatch.setenv("LIFT_SPLIT_POLICY", "temporal")
+    with h5py.File(data, "r+") as f:
+        # Leave the training and test peaks above the threshold.
+        f["Sample_00008/full_concentration"][...] = 0.005
+        f["Sample_00008/sparse_values"][...] = 0.005
+
+    output = tmp_path / "run"
+    options = ["--data-root", str(data), "--grid-size", "32", "--outdir", str(output)]
+    message = r"quality.*strictly above --active-threshold 0\.005.*--best-metric rmse"
+    monkeypatch.setattr("sys.argv", ["train", "--algo", "resnet", "--skip-final-test", *options])
+    with pytest.raises(ValueError, match=message):
+        train.main()
+    with pytest.raises(ValueError, match=message):
+        run_lift.prepare_diffusion_prior(run_lift.parse_args(options), {"1pct": data})
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("metric,weight,peak,missing", [
+    ("quality", 0.5, 0.006, None),
+    ("quality", 0.0, 0.001, None),
+    ("rmse", 0.5, 0.001, None),
+    ("active_rmse", 0.0, 0.004, "--active-threshold"),
+    ("high_rmse", 0.5, 0.02, "--high-threshold"),
+    ("high_rmse", 0.5, 0.021, None),
+])
+def test_selection_checks_only_the_requested_mask(tmp_path, metric, weight, peak, missing):
+    from train import check_selection_targets
+
+    data = tmp_path / "windows.h5"
+    write_examples(data, 32)
+    with h5py.File(data, "r+") as f:
+        field = f["Sample_00008/full_concentration"]
+        field[...] = 0
+        field[-1, 0, 0] = peak
+    args = Namespace(best_metric=metric, quality_active_weight=weight,
+                     active_threshold=0.005, high_threshold=0.02)
+    validation = GasDataset(which="validation", data_root=data, return_sequence=True,
+                            seq_len=4, window_stride=4, split_policy="temporal")
+    try:
+        if missing:
+            with pytest.raises(ValueError, match=missing):
+                check_selection_targets(validation, args)
+        else:
+            check_selection_targets(validation, args)
+    finally:
+        validation.reader.close()
+
+
 def test_training_does_not_implicitly_resume(tmp_path, monkeypatch):
     import train
 
